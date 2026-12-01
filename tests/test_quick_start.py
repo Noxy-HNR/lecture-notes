@@ -132,21 +132,33 @@ def test_menu_makes_no_promise_before_anything_is_known(choices, quiet_menu, mon
 
 def test_option_6_changes_the_settings_and_returns_to_the_menu(choices, quiet_menu, monkeypatch, capsys):
     choices.write_text(json.dumps({"source": "mic", "formatting": "auto"}), encoding="utf-8")
-    asked = answers(monkeypatch, "6", "2", "", "5")
+    asked = answers(monkeypatch, "6", "2", "", "", "5")
     assert main.choose_action(Args()) == "record_pick"
-    assert asked == ["Choose [1]: ", "Choose [1]: ", "Choose [1]: ", "Choose [1]: "]
-    assert json.loads(choices.read_text(encoding="utf-8")) == {"source": "system", "formatting": "auto"}
+    assert asked == ["Choose [1]: ", "Choose [1]: ", "Choose [1]: ", "Minutes [0]: ", "Choose [1]: "]
+    assert json.loads(choices.read_text(encoding="utf-8")) == {"source": "system", "formatting": "auto",
+                                                              "battery_batch_minutes": 0}
     out = capsys.readouterr().out
     assert out.count("What would you like to do?") == 2
     assert "system audio, auto formatting (as last time)" in out
 
 
-def test_option_6_offers_the_current_settings_as_the_defaults(choices, quiet_menu, monkeypatch):
-    choices.write_text(json.dumps({"source": "system", "formatting": "heuristic"}), encoding="utf-8")
-    asked = answers(monkeypatch, "6", "", "", "")
+def test_option_6_turns_battery_batching_on_and_the_menu_says_so(choices, quiet_menu, monkeypatch, capsys):
+    choices.write_text(json.dumps({"source": "mic", "formatting": "auto"}), encoding="utf-8")
+    asked = answers(monkeypatch, "6", "", "", "61", "5", "")
     assert main.choose_action(Args()) == "record"
-    assert asked[1:3] == ["Choose [2]: ", "Choose [3]: "]
-    assert json.loads(choices.read_text(encoding="utf-8")) == {"source": "system", "formatting": "heuristic"}
+    assert asked[3:5] == ["Minutes [0]: ", "Minutes [0]: "]  # 61 is out of range, so it asks again
+    assert json.loads(choices.read_text(encoding="utf-8"))["battery_batch_minutes"] == 5
+    assert "battery batching every 5 min (as last time)" in capsys.readouterr().out
+
+
+def test_option_6_offers_the_current_settings_as_the_defaults(choices, quiet_menu, monkeypatch):
+    choices.write_text(json.dumps({"source": "system", "formatting": "heuristic", "battery_batch_minutes": 10}),
+                       encoding="utf-8")
+    asked = answers(monkeypatch, "6", "", "", "", "")
+    assert main.choose_action(Args()) == "record"
+    assert asked[1:4] == ["Choose [2]: ", "Choose [3]: ", "Minutes [10]: "]
+    assert json.loads(choices.read_text(encoding="utf-8")) == {"source": "system", "formatting": "heuristic",
+                                                              "battery_batch_minutes": 10}
 
 
 # --- not reusing a source that is plainly the wrong one ---------------------------------------

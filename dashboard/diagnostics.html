@@ -201,6 +201,16 @@
       </section>
     </div>
 
+    <div id="bb-panel" hidden>
+      <div class="section-label">Battery batching</div>
+      <p class="muted" id="bb-summary" style="margin:0 0 10px" role="status"></p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="btn" id="bb-toggle" type="button"></button>
+        <label class="muted" style="display:flex;gap:6px;align-items:center">every
+          <select id="bb-minutes" aria-label="Minutes between batches"></select> min</label>
+      </div>
+    </div>
+
     <div id="jev-panel" hidden>
       <div class="section-label">Jev (TypeSafe)</div>
       <p class="muted" id="jev-summary" style="margin:0 0 10px"></p>
@@ -260,6 +270,24 @@ function ago(ts) {
   if (d < 60) return `${Math.floor(d)}s ago`;
   if (d < 3600) return `${Math.floor(d/60)}m ago`;
   return `${Math.floor(d/3600)}h ago`;
+}
+
+// Battery batching (batching.py): windows wait on disk and are transcribed every few minutes, so
+// a transcript that stops moving for that long is expected, not a stall. Says when the next batch runs.
+function clockTime(ts) {
+  return new Date(ts * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+}
+function batchingMetric(b) {
+  if (!b) return '';
+  const queued = `${b.queued_windows} window${b.queued_windows === 1 ? '' : 's'} queued`;
+  if (b.mode === 'kept_loaded') {
+    return metric('Battery batching', 'model kept loaded', b.note || 'batching stopped for this lecture', 'warn');
+  }
+  const when = b.running ? 'transcribing now'
+    : b.next_batch_at ? `next batch ${clockTime(b.next_batch_at)}` : 'nothing waiting';
+  const last = b.last?.at ? ` · last load ${b.last.load_seconds}s at ${clockTime(b.last.at)}` : '';
+  return metric('Battery batching', `every ${b.interval_minutes} min`,
+                b.note ? `${queued} · ${b.note}` : `${queued} · ${when}${last}`, b.note ? 'warn' : 'good');
 }
 
 // Realtime factor is the headline health number: GPU-seconds spent per second of audio.
@@ -346,7 +374,8 @@ async function poll() {
            !active ? '' : ((data.audio_stalled_seconds ?? 0) >= 10 || (data.dropout_seconds ?? 0) >= 3) ? 'bad' : 'good') +
     metric('Transcript guard', (data.guard_repaired ?? 0) + (data.guard_silent ?? 0),
            `${data.guard_repaired ?? 0} loops fixed · ${data.guard_silent ?? 0} silent pieces blanked`,
-           (data.guard_repaired || data.guard_silent) ? 'warn' : '');
+           (data.guard_repaired || data.guard_silent) ? 'warn' : '') +
+    batchingMetric(active ? data.battery_batching : null);
 
   const rtf = data.realtime_factor ?? 0;
   const tokenRate = data.transcription_tokens_per_second ?? 0;
@@ -365,8 +394,9 @@ async function poll() {
            tokenRate ? `last: ${lastTokenRate.toFixed(1)} tok/s · ${data.transcription_tokens_generated ?? 0} tokens total` :
              'available after the next transcription window') +
     metric('Transcribe queue', data.queue_transcription ?? 0,
-           (data.queue_transcription ?? 0) > 2 ? 'backlog building' : 'keeping up',
-           (data.queue_transcription ?? 0) > 2 ? 'warn' : '') +
+           active && data.battery_batching?.mode === 'batching' ? 'waiting for the next battery batch'
+             : (data.queue_transcription ?? 0) > 2 ? 'backlog building' : 'keeping up',
+           !(active && data.battery_batching?.mode === 'batching') && (data.queue_transcription ?? 0) > 2 ? 'warn' : '') +
     metric('Save queue', data.queue_saves ?? 0) +
     metric('Transcriber time', duration(data.transcribe_seconds_spent),
            'Cohere preprocessing, decoding, and guard repairs') +
@@ -472,6 +502,50 @@ document.getElementById('jev-toggle').onclick = async e => {
 };
 loadJev();
 pollWhileVisible(loadJev, 15000);
+</script>
+<script>
+// Battery batching setting. Its own block, so a mistake here cannot stop the live status above.
+// It applies to the next recording; a running one keeps the setting it started with.
+(() => {
+  const $ = id => document.getElementById(id);
+  let state = null;
+  function render(s) {
+    state = s;
+    const select = $('bb-minutes');
+    if (!select.options.length) {
+      for (const m of [2, 5, 10, 15, 20, 30]) select.add(new Option(String(m), String(m)));
+    }
+    if (![...select.options].some(o => o.value === String(s.minutes))) select.add(new Option(String(s.minutes), String(s.minutes)));
+    select.value = String(s.minutes);
+    const override = s.env_override === null || s.env_override === undefined ? ''
+      : ` ${s.env_var} is set (${s.env_override ? s.env_override + ' min' : 'off'}), and it wins over this setting.`;
+    $('bb-summary').textContent =
+      'Transcribes every few minutes instead of every 2 minutes, unloading the model in between so the NVIDIA GPU ' +
+      'can power down on battery. The live transcript lags by up to the interval; Save and Stop transcribe everything ' +
+      'queued first. ' + (s.on ? `On: every ${s.minutes} min, from the next recording.` : 'Off.') + override;
+    $('bb-toggle').textContent = s.on ? 'Turn battery batching off' : 'Turn battery batching on';
+    $('bb-panel').hidden = false;
+  }
+  async function load() {
+    try { const r = await fetch('/api/battery-batching'); if (r.ok) render(await r.json()); } catch {}
+  }
+  async function save(on) {
+    $('bb-toggle').disabled = $('bb-minutes').disabled = true;
+    try {
+      const r = await fetch('/api/battery-batching', { method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-Notes-Dashboard': '1'},
+        body: JSON.stringify({ on, minutes: Number($('bb-minutes').value) }) });
+      const result = await r.json();
+      if (!r.ok) throw new Error(result.error || 'Could not change the setting.');
+      render(result);
+    } catch (error) { $('bb-summary').textContent = error.message; }
+    finally { $('bb-toggle').disabled = $('bb-minutes').disabled = false; }
+  }
+  $('bb-toggle').onclick = () => save(!state?.on);
+  $('bb-minutes').onchange = () => { if (state?.on) save(true); else state.minutes = Number($('bb-minutes').value); };
+  load();
+  pollWhileVisible(load, 15000);
+})();
 </script>
 <script>
 // System health and Free up space. Its own block, so a mistake here cannot stop the live status

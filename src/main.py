@@ -39,6 +39,7 @@ from performance import stage
 import sys
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -50,6 +51,7 @@ import schedule as sched
 import audio
 import capture as capture_module
 import transcribe
+import batching
 import notes
 from storage import atomic_write
 import diarize
@@ -130,6 +132,9 @@ def load_last_choices() -> dict:
             choices["source"] = saved["source"]
         if saved.get("formatting") in notes.FORMATTING_MODES:
             choices["formatting"] = saved["formatting"]
+        # Kept here so saving the source or formatting doesn't drop it (see batching.py).
+        if batching.parse_minutes(saved.get(batching.CHOICE_KEY)) is not None:
+            choices[batching.CHOICE_KEY] = batching.parse_minutes(saved[batching.CHOICE_KEY])
         return choices
     except Exception:
         return {}
@@ -198,14 +203,16 @@ def choose_action(args) -> str:
         formatting = getattr(args, "formatting", None) or choices.get("formatting")
         settings = ""
         if source in SOURCE_LABELS and formatting in FORMATTING_LABELS:
-            settings = f" - {SOURCE_LABELS[source]}, {FORMATTING_LABELS[formatting]} (as last time)"
+            batch = choices.get(batching.CHOICE_KEY) or 0
+            batch_label = f", battery batching every {batch} min" if batch else ""
+            settings = f" - {SOURCE_LABELS[source]}, {FORMATTING_LABELS[formatting]}{batch_label} (as last time)"
         print(c.heading("What would you like to do?"))
         print(f"  1. Record a lecture (default){settings}")
         print("  2. Generate a study guide from a class's notes so far")
         print("  3. Quiz yourself with flashcards")
         print("  4. Open the dashboard (browse/search notes, live diagnostics)")
         print("  5. Record a lecture for a class you pick (ignores the schedule)")
-        print("  6. Change the audio source or note formatting")
+        print("  6. Change the audio source, note formatting or battery batching")
         print(c.dim("  (Already listening, so nothing is missed while you choose. Options 2-4 discard it.)"))
         transcribe.start_dependency_preparation()
         choice = input("Choose [1]: ").strip() or "1"
@@ -217,12 +224,31 @@ def choose_action(args) -> str:
 
 
 def change_recording_settings() -> None:
-    """Menu option 6: asks both questions again, with the current answers as the defaults."""
+    """Menu option 6: asks the questions again, with the current answers as the defaults."""
     current = load_last_choices()
     source = ask_source(current.get("source", "mic"))
     formatting = ask_formatting_mode(current.get("formatting", "auto"))
-    save_last_choices(source=source, formatting=formatting)
-    print(c.success(f"Saved: {SOURCE_LABELS[source]}, {FORMATTING_LABELS[formatting]}."))
+    batch = ask_battery_batching(current.get(batching.CHOICE_KEY, 0))
+    save_last_choices(source=source, formatting=formatting, **{batching.CHOICE_KEY: batch})
+    batch_label = f", battery batching every {batch} min" if batch else ", battery batching off"
+    print(c.success(f"Saved: {SOURCE_LABELS[source]}, {FORMATTING_LABELS[formatting]}{batch_label}."))
+
+
+def ask_battery_batching(default: int = 0) -> int:
+    """0 (off) or minutes between batches. Enter keeps the current answer."""
+    print("Battery batching (lets the NVIDIA GPU power down between transcription batches; the live")
+    print("transcript then lags by up to the interval):")
+    print("  0 = off (transcribe each 2-minute window as it finishes)")
+    print(f"  {batching.MIN_MINUTES}-{batching.MAX_MINUTES} = minutes between batches "
+          f"(10 is a good default, 5 for shorter, quieter batches)")
+    while True:
+        answer = input(f"Minutes [{default}]: ").strip()
+        if not answer:
+            return default
+        minutes = batching.parse_minutes(answer)
+        if minutes is not None:
+            return minutes
+        print(c.warning(f"Enter 0 or a whole number from {batching.MIN_MINUTES} to {batching.MAX_MINUTES}."))
 
 
 def start_model_early_if_class_is_on() -> bool:
@@ -371,6 +397,23 @@ def choose_formatting_mode(args):
     return mode
 
 
+MODEL_COUNTERS = ("repaired_pieces", "silent_pieces", "skipped_silent_pieces", "generated_tokens")
+
+
+def _model_ref(model):
+    try:
+        return weakref.ref(model)  # never keeps an unloaded model (and its VRAM) alive
+    except TypeError:
+        return lambda id_=id(model): id_
+
+
+def _same_model(ref, model) -> bool:
+    if ref is None:
+        return False
+    current = ref()
+    return current is model or (isinstance(current, int) and current == id(model))
+
+
 class RollingTranscriber:
     """Transcribes back-to-back windows, skipping the model on silence, and counts
     consecutive silent windows for the "check the mic" warning."""
@@ -470,54 +513,69 @@ class TranscriptionWorker:
     def _run(self):
         while True:
             job = self._queue.get()
-            offset = 0
             try:
                 if callable(job):
                     job()
-                    continue
-                offset, payload = job
-                with stage('audio_read'):
-                    chunk_audio = self._audio_reader(offset, payload) if self._audio_reader else payload
-                started = time.time()
-                # Restore rolling context on inference failure; never retry result writes.
-                snapshot = {key: copy.deepcopy(getattr(self._transcriber, key))
-                            for key in ('consecutive_silent_chunks',)
-                            if hasattr(self._transcriber, key)}
-                for attempt in range(2):
-                    try:
-                        with stage('transcription_window'):
-                            segments = self._transcriber.process(chunk_audio)
-                        break
-                    except Exception:
-                        for key, value in snapshot.items():
-                            setattr(self._transcriber, key, copy.deepcopy(value))
-                        if attempt:
-                            raise
-                if self._audio_reader:
-                    self._on_result(chunk_audio, segments, time.time() - started,
-                                    offset / audio.SAMPLE_RATE)
                 else:
-                    self._on_result(chunk_audio, segments, time.time() - started)
+                    self.process(job)
             except Exception as e:
-                if not callable(job):
-                    self.failures.append({'offset_frames': offset,
-                                          'frames': payload if self._audio_reader else len(payload),
-                                          'error': str(e)})
-                    if self.failure_path:
-                        try:
-                            atomic_write(self.failure_path, json.dumps(self.failures, indent=2))
-                        except Exception as ledger_error:
-                            print(c.error(f'Could not write recovery ledger: {ledger_error}'))
-                print(c.error(f"Transcription failed at {offset / audio.SAMPLE_RATE:.1f}s: {e}. "
-                              "Captured audio remains available for recovery."))
+                print(c.error(f"Transcription worker step failed: {e}"))
             finally:
                 self._queue.task_done()
 
-    def submit(self, chunk_audio):
+    def process(self, job):
+        """Transcribes one window, (offset, frames or audio), and hands its result to
+        on_result. A failure is recorded in the recovery ledger, never raised. Runs on the
+        worker thread: from the queue, or from a battery batch (see batching.py)."""
+        offset, payload = job
+        try:
+            with stage('audio_read'):
+                chunk_audio = self._audio_reader(offset, payload) if self._audio_reader else payload
+            started = time.time()
+            # Restore rolling context on inference failure; never retry result writes.
+            snapshot = {key: copy.deepcopy(getattr(self._transcriber, key))
+                        for key in ('consecutive_silent_chunks',)
+                        if hasattr(self._transcriber, key)}
+            for attempt in range(2):
+                try:
+                    with stage('transcription_window'):
+                        segments = self._transcriber.process(chunk_audio)
+                    break
+                except Exception:
+                    for key, value in snapshot.items():
+                        setattr(self._transcriber, key, copy.deepcopy(value))
+                    if attempt:
+                        raise
+            if self._audio_reader:
+                self._on_result(chunk_audio, segments, time.time() - started,
+                                offset / audio.SAMPLE_RATE)
+            else:
+                self._on_result(chunk_audio, segments, time.time() - started)
+        except Exception as e:
+            self.failures.append({'offset_frames': offset,
+                                  'frames': payload if self._audio_reader else len(payload),
+                                  'error': str(e)})
+            if self.failure_path:
+                try:
+                    atomic_write(self.failure_path, json.dumps(self.failures, indent=2))
+                except Exception as ledger_error:
+                    print(c.error(f'Could not write recovery ledger: {ledger_error}'))
+            print(c.error(f"Transcription failed at {offset / audio.SAMPLE_RATE:.1f}s: {e}. "
+                          "Captured audio remains available for recovery."))
+
+    def reserve(self, chunk_audio):
+        """The window's place in the recording, (offset, frames) - or (offset, audio) without
+        an audio reader. Windows must be reserved in capture order."""
         offset = self._scheduled_frames
         self._scheduled_frames += len(chunk_audio)
         # A slow GPU queues offsets, not hours of float arrays in memory.
-        self._queue.put((offset, len(chunk_audio) if self._audio_reader else chunk_audio))
+        return offset, len(chunk_audio) if self._audio_reader else chunk_audio
+
+    def enqueue(self, job):
+        self._queue.put(job)
+
+    def submit(self, chunk_audio):
+        self.enqueue(self.reserve(chunk_audio))
 
     def after_pending(self, callback):
         """Run a save snapshot after all audio already submitted, before later audio."""
@@ -1223,6 +1281,15 @@ def _relative_time(dt: datetime) -> str:
     return f"{days} day{'s' if days != 1 else ''} ago"
 
 
+def _queued_window_count(wav_path: Path) -> int:
+    """Windows battery batching queued but never transcribed (a crash, or no RAM at Stop)."""
+    try:
+        ledger = json.loads(wav_path.with_name(wav_path.stem + ".queued.json").read_text(encoding="utf-8"))
+        return len(ledger.get("windows", []))
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
 def list_session_backups():
     # A crash before the first successful transcription can leave only the WAV.
     by_session = {p.name.removesuffix("_raw.txt"): p for p in STATE_DIR.glob("*_raw.txt")}
@@ -1252,6 +1319,9 @@ def list_session_backups():
         else:
             audio_note = c.warning("no audio backup (raw transcript only)")
 
+        queued = _queued_window_count(wav_path)
+        if queued:
+            audio_note += c.warning(f", {queued} window(s) never transcribed (battery batching)")
         print(f"  {class_code:<16} {when:<12} {audio_note}")
         print(c.dim(f"    --resume \"{wav_path if wav_path.exists() else raw_path}\""))
 
@@ -1546,6 +1616,9 @@ def run_resume(target: str, args):
         # Refresh source-linked search for recovered sessions only after transcription succeeds.
         sidecar = wav_path.with_name(wav_path.stem + "_segments.jsonl")
         atomic_write(sidecar, "".join(json.dumps(seg, ensure_ascii=False) + "\n" for seg in all_segments))
+        # Windows battery batching had queued but not transcribed are part of the recording,
+        # so the pass above covered them.
+        wav_path.with_name(wav_path.stem + ".queued.json").unlink(missing_ok=True)
         if not raw_log_path.exists():
             atomic_write(raw_log_path, "".join(seg["text"] + "\n" for seg in all_segments))
 
@@ -1692,6 +1765,11 @@ def run():
                         help='Fast local provisional captions when native assets are installed. '
                              'auto: on while plugged in, off on battery (the preview keeps about two '
                              'CPU cores busy); on: always; off: never')
+    parser.add_argument('--battery-batching', metavar='MINUTES', default=None,
+                        help='Transcribe in batches every MINUTES (1-60; 0 or off = transcribe each window '
+                             'as it finishes), unloading the model in between so the NVIDIA GPU can power '
+                             'down. Default: the saved setting (menu option 6 or the dashboard), or '
+                             f'{batching.ENV_VAR}; off unless set')
     parser.add_argument('--vocabulary-retry', choices=['auto', 'off'], default='auto',
                         help='Retry selected glossary near misses locally after recording')
     parser.add_argument("--diarize", action="store_true",
@@ -1747,6 +1825,11 @@ def run():
         import dashboard
         dashboard.serve()
         return
+
+    try:
+        batch_minutes, batch_source = batching.resolve_minutes(args.battery_batching, LAST_CHOICES_PATH)
+    except ValueError as error:
+        parser.error(str(error))
 
     # Listening starts before the first question is asked, so a lecture that is already under
     # way isn't lost while the menu is on screen. Choosing anything but Record drops it.
@@ -1958,12 +2041,28 @@ def run():
     # Collect short slices for controls and silence checks; transcribe only full windows.
     collect_seconds = min(5.0, args.chunk)
     window_parts = []
-    # Failure-guard counters live on the loaded backend; report this session's share.
-    _model = transcribe.get_model()
-    guard = {"repaired": getattr(_model, "repaired_pieces", 0), "silent": getattr(_model, "silent_pieces", 0),
-             "skipped": getattr(_model, "skipped_silent_pieces", 0)}
-    guard_base = dict(guard)
-    token_stats = {"previous": getattr(_model, "generated_tokens", 0)}
+    # Failure-guard and token counters live on the loaded backend; report this session's share.
+    # Battery batching loads a fresh backend for every batch (its counters start at zero), so
+    # the session totals are kept as sums of per-window increases.
+    counters = {"model": None, "seen": {}, "total": dict.fromkeys(MODEL_COUNTERS, 0)}
+
+    def _counter_increases(model) -> dict:
+        if model is None:
+            return dict.fromkeys(MODEL_COUNTERS, 0)
+        if not _same_model(counters["model"], model):
+            first = counters["model"] is None
+            counters["model"] = _model_ref(model)
+            # The model the startup check loaded may carry counts from before this session.
+            counters["seen"] = {name: (getattr(model, name, 0) or 0) if first else 0 for name in MODEL_COUNTERS}
+        increases = {}
+        for name in MODEL_COUNTERS:
+            value = getattr(model, name, 0) or 0
+            increases[name] = max(0, value - counters["seen"].get(name, 0))
+            counters["seen"][name] = value
+            counters["total"][name] += increases[name]
+        return increases
+
+    _counter_increases(transcribe.loaded_model())  # this session's starting point
 
     def _handle_transcription_result(chunk_audio, segments, transcribe_seconds=0.0, chunk_offset=0.0):
         session.record_segments(segments, chunk_offset)
@@ -1974,37 +2073,53 @@ def run():
             with open(raw_log_path, "a", encoding="utf-8") as f:
                 f.write(f"[{stamp}] {seg['text']}\n")
 
-        model = transcribe.get_model()
-        generated_total = getattr(model, "generated_tokens", token_stats["previous"])
-        generated_tokens = max(0, generated_total - token_stats["previous"])
-        token_stats["previous"] = generated_total
+        increases = _counter_increases(transcribe.loaded_model())
         tel.record_chunk(len(chunk_audio) / audio.SAMPLE_RATE, transcribe_seconds,
-                         len(segments), generated_tokens=generated_tokens)
-        repaired, silent = getattr(model, "repaired_pieces", 0), getattr(model, "silent_pieces", 0)
+                         len(segments), generated_tokens=increases["generated_tokens"])
         window_start = time.strftime("%H:%M", time.localtime(session.session_start + chunk_offset))
-        if repaired > guard["repaired"]:
-            tel.add_event("warning", f"Transcript guard: re-transcribed {repaired - guard['repaired']} "
+        if increases["repaired_pieces"]:
+            tel.add_event("warning", f"Transcript guard: re-transcribed {increases['repaired_pieces']} "
                                      f"looping piece(s) in the audio from {window_start}")
-        if silent > guard["silent"]:
-            tel.add_event("warning", f"Transcript guard: discarded invented text for {silent - guard['silent']} "
+        if increases["silent_pieces"]:
+            tel.add_event("warning", f"Transcript guard: discarded invented text for {increases['silent_pieces']} "
                                      f"silent piece(s) in the audio from {window_start}")
-        skipped = getattr(model, "skipped_silent_pieces", 0)
-        guard.update(repaired=repaired, silent=silent, skipped=skipped)
-        tel.update(guard_repaired=repaired - guard_base["repaired"], guard_silent=silent - guard_base["silent"])
-        tel.update(guard_skipped_silent=skipped - guard_base["skipped"])
+        total = counters["total"]
+        tel.update(guard_repaired=total["repaired_pieces"], guard_silent=total["silent_pieces"],
+                   guard_skipped_silent=total["skipped_silent_pieces"])
         tel.update(consecutive_silent_chunks=transcriber.consecutive_silent_chunks,
-                    queue_transcription=transcription_worker.pending_count(),
+                    queue_transcription=_transcription_backlog(),
                     queue_saves=save_worker.pending_count())
         tel.flush()
 
 
     transcription_worker = TranscriptionWorker(transcriber, _handle_transcription_result, session.read_audio,
                                               wav_path.with_suffix('.failed.json'))
+    # Battery batching (off by default): windows queue up and are transcribed every few minutes,
+    # with the model unloaded in between so the NVIDIA GPU can power down. See batching.py.
+    batcher = None
+    if batch_minutes:
+        def batch_notice(level, message):
+            print({"error": c.error, "warning": c.warning}.get(level, c.dim)(message))
+            tel.add_event(level, message)
+
+        batcher = batching.BatchScheduler(
+            transcription_worker, batch_minutes, ledger_path=wav_path.with_suffix('.queued.json'),
+            telemetry=tel, notify=batch_notice)
+        batcher.start()
+        message = (f"Battery batching on ({batch_source}): transcribing every {batch_minutes} min, with the "
+                   f"model unloaded in between so the GPU can power down. The live transcript lags by "
+                   f"up to {batch_minutes} min; Save and Stop transcribe everything queued first.")
+        print(c.info(message))
+        tel.add_event("info", message)
+    window_target = batcher or transcription_worker  # where finished windows and save snapshots go
+
+    def _transcription_backlog() -> int:
+        return transcription_worker.pending_count() + (batcher.queued_windows() if batcher else 0)
 
     def _flush_window():
         """Sends everything captured since the last window to the accurate pass."""
         if window_parts:
-            transcription_worker.submit(np.concatenate(window_parts))
+            window_target.submit(np.concatenate(window_parts))
             window_parts.clear()
 
     # Ctrl+C requests shutdown; it must never interrupt queue/offset mutations.
@@ -2103,9 +2218,13 @@ def run():
                     if session.has_pending():
                         _save(cls, session, session_date, formatting_mode, note="(manual save)",
                               save_worker=save_worker, telemetry=tel)
-                transcription_worker.after_pending(save_requested_audio)
+                window_target.after_pending(save_requested_audio)
                 last_autosave = time.time()  # reset either way - that's what was asked for
                 continue
+
+            if batcher is not None:
+                batcher.tick()
+                tel.update(queue_transcription=_transcription_backlog())
 
             if chunk_audio is None:
                 continue  # nothing captured yet (e.g. very start) - keep waiting
@@ -2153,6 +2272,16 @@ def run():
             if tail_audio is not None and len(tail_audio) > 0:
                 window_parts.append(tail_audio)
             _flush_window()  # the partly filled last window plus the tail, as one accurate pass
+            if batcher is not None:
+                queued = batcher.queued_windows()
+                if queued:
+                    _step(f"Transcribing the {queued} queued window(s) (battery batching)...")
+                untranscribed = batcher.finish()
+                if untranscribed:
+                    message = (f"{untranscribed} audio window(s) could not be transcribed before stopping "
+                               f"({batcher.note}). The audio is safe; run --resume \"{wav_path}\" later.")
+                    print(c.error(message))
+                    tel.add_event("error", message)
             transcription_worker.wait_idle()
             if transcription_worker.failures:
                 message = f'{len(transcription_worker.failures)} audio window(s) need recovery. Run --resume "{wav_path}" after this session.'
@@ -2171,7 +2300,6 @@ def run():
                 terms = vocab.terms_for_class(cls['code'])
                 if terms and any(vocabulary_retry.target(s['text'], terms) for s in session.all_segments):
                     _step('Checking selected vocabulary against the saved audio...')
-                    _model = None
                     transcribe.unload_model()
                     retry_result = vocabulary_retry.retry_session(session, terms)
                     accepted_retries = retry_result['accepted']
@@ -2181,7 +2309,6 @@ def run():
 
             if alignment.available() and session.all_segments:
                 _step('Adding word timestamps to the saved transcript...')
-                _model = None
                 transcribe.unload_model()  # inference is drained; alignment gets its own GPU budget
                 alignment_result = alignment.align_session(session)
                 tel.add_event('warning' if alignment_result['failed'] else 'info',

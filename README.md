@@ -793,6 +793,60 @@ theoretical hardening:
   dropout after a resume, a USB mic hiccup): it logs the error (surfaced in
   the console) and reopens the recorder instead of capture dying silently.
 
+## Battery batching (MAX POWER SAVING)
+
+Part of **MAX POWER SAVING (battery)**; this section belongs under it. Off by default. Code:
+`src/batching.py`.
+
+Normally the recorder keeps the transcription model loaded on the NVIDIA GPU for the whole
+lecture and transcribes each 2-minute window as soon as it ends. While the model is loaded the
+GPU never powers down. With battery batching on, finished windows wait on disk instead. Every N
+minutes (default 10) the recorder:
+
+1. loads the model,
+2. transcribes all queued windows in order,
+3. unloads the model.
+
+About 10-15 s after the unload the GPU drops to its off state (D3) and stays there until the
+next batch. Window boundaries, decoding settings and the transcript are exactly the same as
+without batching. Only the timing changes, so the live transcript lags by up to N minutes.
+
+**Turning it on.** Any of these work, and each applies to the next recording:
+- **Diagnostics page:** the **Battery batching** panel, with the interval (2, 5, 10, 15, 20 or 30
+  minutes).
+- **Recorder menu:** option **6**. Enter `0` for off or `1`-`60` minutes.
+- **One launch only:** `--battery-batching 10`, or `--battery-batching 0` to turn it off.
+- **Environment:** `LECTURE_NOTES_BATTERY_BATCH_MINUTES=10`. It wins over the saved setting.
+
+The menu and the Diagnostics panel save the setting to `state/recorder_choices.json`, next to the
+audio source and formatting. Use 10 minutes for the biggest saving, or 5 for shorter, quieter
+batches.
+
+**While recording.** The Diagnostics page shows a **Battery batching** card with how many
+windows are queued and when the next batch runs, so a transcript that stops moving for a few
+minutes isn't mistaken for a stall. **Save** and **Stop** transcribe everything queued before
+they save.
+
+**Memory safety** (see `C:\AI\AGENTS.md`):
+- **Checked before every load.** Available physical RAM must cover the load (0.75 GB) plus a
+  1 GB margin. If it doesn't, nothing loads: the windows stay queued and the next interval
+  tries again.
+- **After 3 postponed batches in a row,** the recorder keeps the model loaded for the rest of
+  the lecture, as it does without batching. The card says so.
+- **Loads and unloads run one at a time** on the same thread, so a new load never starts while
+  an unload is still going.
+- **A failed load loses nothing.** The windows stay queued.
+
+**Nothing is lost.** The WAV is always the record. Queued windows are listed in
+`state/<recording>.queued.json` while they wait. Suppose the recorder crashes, or there still
+isn't enough RAM after waiting 2 minutes at Stop. `--resume` then re-transcribes the whole
+recording, queued windows included, and `--list-sessions` shows how many were never transcribed.
+
+**What still keeps the GPU on.** Local note formatting (the llama-server formatter used with
+`--formatting local`), live preview captions (off on battery by default), and any browser or app
+rendering on the NVIDIA GPU. Word alignment and vocabulary retry still run at the end of the
+lecture, after the last batch.
+
 ## Recorder efficiency experiments
 
 Measured results, accuracy checks, and the decisions about defaults are in

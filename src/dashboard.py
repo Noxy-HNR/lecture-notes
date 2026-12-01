@@ -349,6 +349,7 @@ FEATURE_GETS = {
     "/api/cleanup": ("lesson_cleanup", "scan"),     # scan() - read-only
     "/api/repair": ("repair", "overview"),          # overview(class_code) - read-only
     "/api/repair/job": ("repair", "current_job"),   # current_job()
+    "/api/battery-batching": ("batching", "settings_status"),  # the saved setting
 }
 FEATURE_POSTS = {
     "/api/lessons/cancel": ("lessons", "cancel_job_request"),   # {job_id}
@@ -359,6 +360,7 @@ FEATURE_POSTS = {
     "/api/repair/start": ("repair", "start_job"),                # {class_code, keys?, action?}
     "/api/repair/cancel": ("repair", "cancel_job"),              # {}
     "/api/repair/move": ("repair", "move_session"),              # {class_code, session_id, target}
+    "/api/battery-batching": ("batching", "set_setting"),        # {on, minutes?}
 }
 
 

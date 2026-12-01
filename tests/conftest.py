@@ -7,6 +7,7 @@ running after monkeypatch restores the real paths, and would then write fake sta
 a live recording's dashboard. These paths are pointed at a temp folder once for the whole
 run and deliberately never restored. Tests can still monkeypatch them further.
 """
+import os
 import sys
 from pathlib import Path
 
@@ -39,10 +40,12 @@ def isolate_live_state_files(tmp_path_factory):
     main.STARTUP_TIMING_LOG = state / "startup_timings.jsonl"
     # The audio source and formatting remembered between launches: never the real file.
     main.LAST_CHOICES_PATH = state / "recorder_choices.json"
+    import batching  # battery batching is saved in the same file
+    batching.CHOICES_PATH = main.LAST_CHOICES_PATH
+    os.environ.pop(batching.ENV_VAR, None)  # a developer's own setting must not batch the tests
     # The recorder loads its model at the menu when schedule.json says a class is on. Left on,
     # running the tests during class hours would load the real model onto the GPU.
     main.PRELOAD_MODEL_AT_MENU = False
-    import os
     os.environ["LECTURE_NOTES_PRELOAD_AT_MENU"] = "0"  # recorders started as subprocesses too
     # The end of a recorded session starts a background cleanup (repair.py) and the dashboard
     # starts one on launch; from a test either would run against the real notes and state.
