@@ -205,6 +205,13 @@
       <div class="section-label">Jev (TypeSafe)</div>
       <p class="muted" id="jev-summary" style="margin:0 0 10px"></p>
       <button class="btn" id="jev-toggle"></button>
+      <form id="jev-key-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px" autocomplete="off">
+        <input id="jev-key" type="password" autocomplete="off" spellcheck="false" aria-label="TypeSafe API key"
+               placeholder="Paste your TypeSafe API key" style="flex:1 1 260px;min-width:0;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-inset);color:var(--text);font:inherit">
+        <button class="btn" type="submit" id="jev-key-save">Save key</button>
+        <button class="btn" type="button" id="jev-key-remove" hidden>Remove saved key</button>
+      </form>
+      <p class="muted" id="jev-key-note" role="status" style="margin:6px 0 0"></p>
     </div>
 
     <div class="two-col">
@@ -446,13 +453,16 @@ function renderJev(j) {
     : j.waiting ? ` ${j.waiting} recording${j.waiting === 1 ? '' : 's'} waiting to be read.` : '';
   const spent = j.scanned_calls ? ` ${j.scanned_calls.toLocaleString()} calls so far, about $${j.scanned_cost_usd.toFixed(2)}.` : '';
   const state = !j.status.enabled ? 'Off: nothing is sent.'
-    : j.status.key === 'missing' ? 'No key yet: add your TypeSafe key in the C:\\AI dashboard’s Settings tab.'
-    : `On, using the key from ${j.status.key}.`;
+    : j.status.key === 'missing' ? 'No key yet: paste your TypeSafe key below.'
+    : `On, using the key from ${j.status.key === 'this app' ? 'this app (saved encrypted)' : j.status.key}.`;
   document.getElementById('jev-summary').textContent =
     'Reads each finished recording’s transcript for exam hints, announcements and likely mis-hearings. ' +
     `${state}${j.status.ready ? reading + spent : ''}` +
     (j.status.ready && scan.last_error ? ` Last problem: ${scan.last_error}` : '');
   document.getElementById('jev-toggle').textContent = j.status.enabled ? 'Turn Jev off' : 'Turn Jev on';
+  document.getElementById('jev-key-remove').hidden = j.status.key !== 'this app';
+  document.getElementById('jev-key').placeholder = j.status.key === 'missing'
+    ? 'Paste your TypeSafe API key' : 'Paste a new key to replace the current one';
   document.getElementById('jev-panel').hidden = false;
 }
 async function loadJev() {
@@ -469,6 +479,32 @@ document.getElementById('jev-toggle').onclick = async e => {
     renderJev(result);
   } catch (error) { document.getElementById('jev-summary').textContent = error.message; }
   finally { e.target.disabled = false; }
+};
+async function sendJevKey(payload, busyText) {
+  const note = document.getElementById('jev-key-note');
+  const buttons = [document.getElementById('jev-key-save'), document.getElementById('jev-key-remove')];
+  buttons.forEach(b => b.disabled = true);
+  note.textContent = busyText;
+  try {
+    const r = await fetch('/api/jev/key', { method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Notes-Dashboard': '1'}, body: JSON.stringify(payload) });
+    const result = await r.json();
+    if (!r.ok || !result.ok) throw new Error(result.error || 'Could not save the key.');
+    document.getElementById('jev-key').value = '';
+    note.textContent = result.note;
+    renderJev(result);
+  } catch (error) { note.textContent = error.message; }
+  finally { buttons.forEach(b => b.disabled = false); }
+}
+document.getElementById('jev-key-form').onsubmit = e => {
+  e.preventDefault();
+  const key = document.getElementById('jev-key').value.trim();
+  if (!key) { document.getElementById('jev-key-note').textContent = 'Paste the key first.'; return; }
+  sendJevKey({ key }, 'Checking the key with TypeSafe…');
+};
+document.getElementById('jev-key-remove').onclick = () => {
+  if (confirm('Remove the TypeSafe key saved in this app? Jev stops until you enter one again.'))
+    sendJevKey({ remove: true }, 'Removing…');
 };
 loadJev();
 pollWhileVisible(loadJev, 15000);

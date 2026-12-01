@@ -658,6 +658,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/jev/settings":
             self._jev_settings_post()
             return
+        if parsed.path == "/api/jev/key":
+            self._jev_key_post()
+            return
         if parsed.path != "/api/command":
             self._send(b"not found", "text/plain", 404)
             return
@@ -688,6 +691,35 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": refusal}, 409)
             return
         self._json({"ok": telemetry.send_command(action)})
+
+    def _jev_key_post(self):
+        """Saves or removes the TypeSafe key entered on the Diagnostics page. Same rules as the
+        other settings: this dashboard's own page only. The key is never logged or sent back."""
+        if not self._from_this_dashboard():
+            self._json({'ok': False, 'error': 'The key can only be changed from this dashboard.'}, 403)
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._json({"ok": False, "error": "JSON request required"}, 415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 2000:
+                raise ValueError("Request is empty or too large")
+            body = json.loads(self._read_body(length))
+            if not isinstance(body, dict):
+                raise ValueError("Expected a JSON object")
+            import jev
+            if body.get("remove") is True:
+                jev.remove_key()
+                result = {"verified": False, "note": "Removed the saved key"}
+            else:
+                result = jev.save_key(body.get("key"))
+        except (ValueError, TypeError, OSError) as error:
+            self._json({"ok": False, "error": str(error)}, 400)
+            return
+        if SCANNER:
+            SCANNER.wake()
+        self._json({"ok": True, **result, **jev_overview()})
 
     def _jev_settings_post(self):
         """Turns Jev on or off. Same rules as the recorder buttons: this dashboard's own page only."""

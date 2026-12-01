@@ -602,9 +602,16 @@ first.
 Nothing else leaves the machine, and nothing Jev sends back is stored except the probabilities.
 Code: `src/jev.py`, `src/highlights.py`.
 
-**Key.** It uses the TypeSafe key saved in the `C:\AI` dashboard's **Settings** tab
-(`C:\AI\Switchboard\.env`); `TYPESAFE_API_KEY` in the environment takes precedence. With no key,
-or with Jev turned off, nothing is sent and the pages look exactly as before.
+**Key.** Paste your TypeSafe API key into the Jev panel on the **Diagnostics** page and select
+**Save key**.
+- **Checked first.** The app sends one tiny request (a fraction of a cent). A key TypeSafe rejects
+  isn't saved. If TypeSafe can't be reached, the key is saved anyway and the page says so.
+- **Stored encrypted.** It goes into `state/jev_key.dat`, encrypted with Windows DPAPI, so only your
+  Windows account on this PC can read it. The page never shows it again; **Remove saved key** deletes it.
+- **Precedence.** `TYPESAFE_API_KEY` in the environment wins over the saved key. The old
+  `C:\AI\Switchboard\.env` is still read if it exists.
+
+With no key, or with Jev turned off, nothing is sent and the pages look exactly as before.
 
 **Cost.** About 1,600 input tokens per segment, so roughly 1 cent for a 75-minute lecture
 (TypeSafe bills input tokens, $0.042 per million).

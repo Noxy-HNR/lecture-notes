@@ -39,6 +39,9 @@ def isolate_live_state_files(tmp_path_factory):
     main.STARTUP_TIMING_LOG = state / "startup_timings.jsonl"
     # The audio source and formatting remembered between launches: never the real file.
     main.LAST_CHOICES_PATH = state / "recorder_choices.json"
+    # The TypeSafe key saved on the Diagnostics page: tests must never read or overwrite it.
+    import jev
+    jev.KEY_PATH = state / "jev_key.dat"
     # The recorder loads its model at the menu when schedule.json says a class is on. Left on,
     # running the tests during class hours would load the real model onto the GPU.
     main.PRELOAD_MODEL_AT_MENU = False
