@@ -850,9 +850,12 @@ records (see **Sleep prevention** above), and battery sleep is set separately.
   a time didn't change it.
 - Each 120-second transcription window costs about 3 s of GPU work (peak ~43-50 W), roughly
   0.7 W on average. A GPU underclock saves only about 0.1-0.3 W of that and doesn't change idle.
-- Chromium-based browsers (Brave) can render on the NVIDIA GPU even with Windows' graphics
-  setting at **Power saving**. NVIDIA App → Graphics → Program settings → **Integrated
-  graphics** is the setting to try.
+- With nothing set, Brave rendered on the NVIDIA GPU (`brave://gpu` listed it as GPU0
+  *ACTIVE*). Setting **Settings → System → Display → Graphics → Brave → GPU preference →
+  Power saving** and restarting Brave moved it to Intel graphics, and the NVIDIA GPU then
+  powered down fully (device state D3). Set this in the Settings page: writing the same
+  `UserGpuPreferences` registry value directly did not take effect on Windows build 26300.
+  Check with `brave://gpu`: Intel should be the GPU marked *ACTIVE*.
 
 ## Recorder efficiency experiments
 
