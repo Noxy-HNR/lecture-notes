@@ -85,6 +85,64 @@ def test_saved_values_reach_disk_before_anything_changes(plan, monkeypatch):
     assert seen["file"]["on"] is True and seen["file"]["saved"]
 
 
+def test_a_failed_restore_keeps_its_original_value_for_a_retry(plan, monkeypatch):
+    fake, before = plan
+    power_saver.turn_on(run=fake, sweep=lambda: [])
+    stubborn = power_saver.SETTINGS[0][2]
+    real_write = power_saver.write_battery_value
+    refusals = {"left": 1}
+
+    def write(sub, setting, value, run):
+        if setting == stubborn and refusals["left"]:
+            refusals["left"] -= 1
+            return False
+        return real_write(sub, setting, value, run)
+    monkeypatch.setattr(power_saver, "write_battery_value", write)
+
+    first = power_saver.turn_off(run=fake)
+    assert first["on"] is True                      # still on: one setting is still changed
+    assert power_saver._load()["saved"] == {power_saver.SETTINGS[0][0]: before[stubborn]}
+    assert any("could not restore" in line for line in first["last_report"])
+
+    second = power_saver.turn_off(run=fake)
+    assert second["on"] is False
+    assert fake.dc == before
+
+
+def test_two_tabs_turning_it_on_at_once_keep_the_real_originals(plan, monkeypatch):
+    """Forces the bad interleaving: tab B reads "off" before tab A saves "on", then snapshots
+    after A has applied. Without the lock B saves A's power-saving values as the originals."""
+    import threading
+    fake, before = plan
+    b_loaded, a_done = threading.Event(), threading.Event()
+    real_load, real_read = power_saver._load, power_saver.read_battery_value
+
+    def load():
+        state = real_load()
+        if threading.current_thread().name == "B":
+            b_loaded.set()
+        return state
+
+    def read(sub, setting, run):
+        if threading.current_thread().name == "A":
+            b_loaded.wait(0.5)                       # let B load first (it can't, under the lock)
+        else:
+            a_done.wait(2)                           # B snapshots only after A has applied
+        return real_read(sub, setting, run)
+    monkeypatch.setattr(power_saver, "_load", load)
+    monkeypatch.setattr(power_saver, "read_battery_value", read)
+
+    def tab_a():
+        power_saver.turn_on(run=fake, sweep=lambda: [])
+        a_done.set()
+    a = threading.Thread(target=tab_a, name="A")
+    b = threading.Thread(target=power_saver.turn_on, kwargs={"run": fake, "sweep": lambda: []}, name="B")
+    a.start(); b.start(); a.join(); b.join()
+    monkeypatch.setattr(power_saver, "read_battery_value", real_read)
+    power_saver.turn_off(run=fake)
+    assert fake.dc == before
+
+
 def test_set_mode_rejects_anything_but_a_boolean(plan):
     with pytest.raises(ValueError):
         power_saver.set_mode({"on": "yes"})

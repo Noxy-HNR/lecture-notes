@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -247,7 +248,23 @@ def status(run=_run):
             "last_report": state.get("last_report", [])}
 
 
+# The dashboard serves each request on its own thread, so two open Diagnostics tabs can switch at
+# once. Every load -> snapshot -> apply -> save runs under this lock; otherwise the second "on"
+# could snapshot the values the first one just applied and save those as the originals.
+_transition = threading.Lock()
+
+
 def turn_on(run=_run, sweep=end_strays):
+    with _transition:
+        return _turn_on(run, sweep)
+
+
+def turn_off(run=_run):
+    with _transition:
+        return _turn_off(run)
+
+
+def _turn_on(run, sweep):
     state = _load()
     report = []
     if not state.get("on"):
@@ -274,19 +291,31 @@ def turn_on(run=_run, sweep=end_strays):
     return status(run)
 
 
-def turn_off(run=_run):
+def _turn_off(run):
     state = _load()
     report = []
-    if state.get("on"):
-        by_key = {key: (sub, setting, label) for key, sub, setting, _, label in SETTINGS}
-        for key, before in state.get("saved", {}).items():
-            if key in by_key:
-                sub, setting, label = by_key[key]
-                ok = write_battery_value(sub, setting, before, run)
-                report.append(f"{label}: {'restored' if ok else 'could not restore'}")
-        _activate(run)
+    if not state.get("on"):
+        _save({"on": False, "last_report": report})
+        return status(run)
+    by_key = {key: (sub, setting, label) for key, sub, setting, _, label in SETTINGS}
+    failed = {}
+    for key, before in state.get("saved", {}).items():
+        if key not in by_key:
+            continue
+        sub, setting, label = by_key[key]
+        if write_battery_value(sub, setting, before, run):
+            report.append(f"{label}: restored")
+        else:
+            failed[key] = before
+            report.append(f"{label}: could not restore; turn the switch off again to retry")
+    _activate(run)
+    if failed:
+        # Keep the original values that didn't go back, and stay on, so turning it off again
+        # retries them instead of losing them.
+        _save({**state, "on": True, "saved": failed, "last_report": report})
+    else:
         report.append("Ended processes stay closed until you open them again or sign in again.")
-    _save({"on": False, "last_report": report})
+        _save({"on": False, "last_report": report})
     return status(run)
 
 
