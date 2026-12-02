@@ -119,6 +119,7 @@ def test_a_due_batch_loads_once_transcribes_in_order_and_unloads(tmp_path, loads
     assert not rig.ledger.exists()
     assert rig.scheduler.queued_windows() == 0
     assert rig.scheduler.last["windows"] == 3
+    assert rig.notices[-1][0] == "info" and "Battery batch 1: model loaded in" in rig.notices[-1][1]
     # the next batch is a whole interval after this one
     assert rig.scheduler.next_due == pytest.approx(rig.clock.now + 600)
 

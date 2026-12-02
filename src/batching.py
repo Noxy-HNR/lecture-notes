@@ -389,6 +389,9 @@ class BatchScheduler:
                     self.note = ""
                 self.next_due = self._clock() + self.interval
                 self._write_ledger()
+            self._say("info", f"Battery batch {self.batches}: model loaded in {load_seconds:.1f}s, "
+                              f"{windows} window(s) transcribed in {self.last['seconds']:.1f}s total"
+                              + ("; model unloaded" if unload and self.mode == "batching" else ""))
             self._publish(flush=True)
 
     def _unload_safely(self):
