@@ -25,6 +25,9 @@ Usage:
 Stop recording any time with Ctrl+C. Notes are saved (with a safety autosave
 every few minutes) even if you stop abruptly.
 """
+import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # before numpy: it reserves ~30 MB per CPU thread (0.6 GB here); nothing in the app needs BLAS threads
+
 import storage
 import argparse
 import json
