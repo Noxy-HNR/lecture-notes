@@ -438,3 +438,15 @@ def test_diagnostics_page_shows_queue_and_next_batch():
     page = (Path(__file__).resolve().parents[1] / "dashboard" / "diagnostics.html").read_text(encoding="utf-8")
     assert "batchingMetric(active ? data.battery_batching : null)" in page
     assert "next batch" in page and "model kept loaded" in page and "/api/battery-batching" in page
+
+
+def test_a_setting_changed_at_the_menu_applies_to_this_recording(recorder, monkeypatch):
+    """Menu option 6 runs after launch; the recording that follows uses what it saved."""
+    def change_then_record(args):
+        batching.save_minutes(5, main.LAST_CHOICES_PATH)
+        return "record"
+
+    monkeypatch.setattr(main, "choose_action", change_then_record)
+    saves, wav, segments = _run_recorder(recorder, monkeypatch)
+    assert telemetry.read_status()["battery_batching"]["interval_minutes"] == 5
+    assert saves == ["window 1 window 2"]

@@ -1827,7 +1827,7 @@ def run():
         return
 
     try:
-        batch_minutes, batch_source = batching.resolve_minutes(args.battery_batching, LAST_CHOICES_PATH)
+        batching.resolve_minutes(args.battery_batching, LAST_CHOICES_PATH)  # a bad value fails here, before recording
     except ValueError as error:
         parser.error(str(error))
 
@@ -2097,6 +2097,8 @@ def run():
     # Battery batching (off by default): windows queue up and are transcribed every few minutes,
     # with the model unloaded in between so the NVIDIA GPU can power down. See batching.py.
     batcher = None
+    # Read now, not at launch: menu option 6 may have changed it since (CLI and env still win).
+    batch_minutes, batch_source = batching.resolve_minutes(args.battery_batching, LAST_CHOICES_PATH)
     if batch_minutes:
         def batch_notice(level, message):
             print({"error": c.error, "warning": c.warning}.get(level, c.dim)(message))
