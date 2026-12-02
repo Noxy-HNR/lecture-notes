@@ -119,9 +119,19 @@ REPAIR_SUB_PIECE_SECONDS = 10.0
 #     lecturer talking in it is never touched, and any piece with more text than the phrase
 #     is kept as it is. A real "thank you" said into an otherwise quiet piece is dropped too,
 #     which costs the notes nothing.
+#     "Quiet" is relative to the lecturer once enough speech has been heard: the threshold is
+#     SPEECH_LEVEL_RATIO x the median level of recent real-speech pieces, kept within
+#     QUIET_THRESHOLD_RANGE, so a loud hall's floor can't pass for speech and a soft-spoken
+#     lecturer's "thank you" isn't called quiet. Until SPEECH_LEVEL_MIN_PIECES speech pieces
+#     are in (or in a room with no speech at all, like the library), QUIET_PIECE_RMS applies.
 QUIET_PIECE_RMS = 0.025
 QUIET_PIECE_PERCENTILE = 90
 QUIET_SLICE_SECONDS = 0.5
+SPEECH_LEVEL_RATIO = 0.4
+SPEECH_LEVEL_MIN_PIECES = 3       # ~1.5 min of speech
+SPEECH_LEVEL_HISTORY = 60         # ~30 min of pieces: follows the lecturer, not one shout
+SPEECH_LEVEL_MIN_WORDS = 5        # a piece counts as speech only with real text in it
+QUIET_THRESHOLD_RANGE = (0.01, 0.05)
 STOCK_PHRASES = frozenset({
     "thank you", "thank you very much", "thank you so much", "thanks", "thanks a lot",
     "thanks for watching", "thank you for watching", "thank you for listening",
@@ -153,15 +163,47 @@ def is_stock_phrase(text: str) -> bool:
     return found
 
 
-def is_quiet_audio(samples, sample_rate: int) -> bool:
-    """True if no real speech is in the piece: the QUIET_PIECE_PERCENTILE-th percentile of its
-    half-second slice levels is under QUIET_PIECE_RMS, so one cough or bump doesn't count."""
+def piece_level(samples, sample_rate: int) -> float:
+    """The QUIET_PIECE_PERCENTILE-th percentile of the piece's half-second slice RMS, so one
+    cough or bump doesn't make a quiet piece loud."""
     step = max(1, int(QUIET_SLICE_SECONDS * sample_rate))
     slices = [samples[i:i + step] for i in range(0, len(samples), step)]
     if not slices:
-        return True
+        return 0.0
     rms = [float(np.sqrt(np.mean(np.square(s, dtype=np.float64)))) for s in slices]
-    return float(np.percentile(rms, QUIET_PIECE_PERCENTILE)) < QUIET_PIECE_RMS
+    return float(np.percentile(rms, QUIET_PIECE_PERCENTILE))
+
+
+class SpeakingLevel:
+    """Running speaking level of the current recording, from pieces with real text in them.
+    Module-level (`speaking_level`) so it survives battery batching's model reloads."""
+    def __init__(self):
+        from collections import deque
+        self.levels = deque(maxlen=SPEECH_LEVEL_HISTORY)
+
+    def observe(self, text: str, samples, sample_rate: int) -> None:
+        if len(re.findall(r"[a-z0-9']+", (text or "").lower())) >= SPEECH_LEVEL_MIN_WORDS:
+            self.levels.append(piece_level(samples, sample_rate))
+
+    def quiet_threshold(self) -> float:
+        if len(self.levels) < SPEECH_LEVEL_MIN_PIECES:
+            return QUIET_PIECE_RMS
+        low, high = QUIET_THRESHOLD_RANGE
+        return min(high, max(low, SPEECH_LEVEL_RATIO * float(np.median(self.levels))))
+
+    def reset(self) -> None:
+        self.levels.clear()
+
+
+speaking_level = SpeakingLevel()
+
+
+def is_quiet_audio(samples, sample_rate: int, threshold: float | None = None) -> bool:
+    """True if no real speech is in the piece: piece_level() is under the threshold
+    (default: the current recording's, see SpeakingLevel)."""
+    if threshold is None:
+        threshold = speaking_level.quiet_threshold()
+    return piece_level(samples, sample_rate) < threshold
 
 
 def is_quiet_stock_phrase(text: str, samples, sample_rate: int) -> bool:
@@ -310,6 +352,8 @@ class _CohereBackend:
             elif is_quiet_stock_phrase(text, piece, sample_rate):
                 self.silent_pieces += 1
                 text = ""
+            else:
+                speaking_level.observe(text, piece, sample_rate)  # clean pieces only, not repairs
             guarded.append(text)
         return guarded
 

@@ -1960,6 +1960,7 @@ def run():
     window_parts = []
     # Failure-guard counters live on the loaded backend; report this session's share.
     _model = transcribe.get_model()
+    transcribe.speaking_level.reset()  # each lecture learns its own speaking level
     guard = {"repaired": getattr(_model, "repaired_pieces", 0), "silent": getattr(_model, "silent_pieces", 0),
              "skipped": getattr(_model, "skipped_silent_pieces", 0)}
     guard_base = dict(guard)

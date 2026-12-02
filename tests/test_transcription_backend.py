@@ -107,6 +107,12 @@ class TestCohereFailureGuards:
     a greedy-decoding loop on very quiet room audio. The normal decode is faked; the guard is real."""
     SR = audio.SAMPLE_RATE
 
+    @pytest.fixture(autouse=True)
+    def _fresh_speaking_level(self):
+        transcribe.speaking_level.reset()  # one test's speech must not set another's threshold
+        yield
+        transcribe.speaking_level.reset()
+
     def _backend(self, window_texts, piece_seconds, repair_texts=()):
         backend = object.__new__(transcribe._CohereBackend)
         backend.decode_calls = []
@@ -201,6 +207,40 @@ class TestCohereFailureGuards:
         backend = self._backend(["Thank you.", "you"], [30, 30])
         backend._piece_lengths = lambda samples: [len(samples)]  # count mismatch -> one segment
         assert backend.transcribe(np.full(60 * self.SR, 0.004, dtype=np.float32), self.SR) == []
+
+    def test_threshold_follows_the_lecturer_once_speech_is_heard(self):
+        level = transcribe.SpeakingLevel()
+        assert level.quiet_threshold() == transcribe.QUIET_PIECE_RMS  # nothing heard yet
+        speech = np.full(30 * self.SR, 0.1, dtype=np.float32)
+        level.observe("Thank you.", speech, self.SR)  # too few words to count as speech
+        for _ in range(3):
+            level.observe("The cell membrane is a lipid bilayer.", speech, self.SR)
+        assert level.quiet_threshold() == pytest.approx(0.04)  # 0.4 x 0.1
+        loud = transcribe.SpeakingLevel()
+        for _ in range(3):
+            loud.observe("Organic chemistry starts with carbon today.", np.full(self.SR, 0.5, dtype=np.float32), self.SR)
+        assert loud.quiet_threshold() == transcribe.QUIET_THRESHOLD_RANGE[1]  # capped
+        level.reset()
+        assert level.quiet_threshold() == transcribe.QUIET_PIECE_RMS
+
+    def test_loud_hall_floor_is_quiet_relative_to_a_loud_lecturer(self, monkeypatch):
+        # A hall whose floor (0.03) is above the fixed 0.025, with a lecturer at 0.1.
+        level = transcribe.SpeakingLevel()
+        for _ in range(3):
+            level.observe("Electrons fill the lowest orbitals first.", _speech(30.0), self.SR)
+        monkeypatch.setattr(transcribe, "speaking_level", level)
+        backend = self._backend(["Thank you."], [30])
+        assert backend.transcribe(np.full(30 * self.SR, 0.03, dtype=np.float32), self.SR) == []
+        assert backend.silent_pieces == 1
+
+    def test_soft_lecturer_saying_thank_you_is_kept(self, monkeypatch):
+        level = transcribe.SpeakingLevel()  # lecturer at 0.03 -> threshold clamps to 0.012
+        for _ in range(3):
+            level.observe("Electrons fill the lowest orbitals first.", np.full(self.SR, 0.03, dtype=np.float32), self.SR)
+        monkeypatch.setattr(transcribe, "speaking_level", level)
+        backend = self._backend(["Thank you."], [10])
+        said = np.full(10 * self.SR, 0.02, dtype=np.float32)  # under 0.025, but near the speaker
+        assert [s["text"] for s in backend.transcribe(said, self.SR)] == ["Thank you."]
 
     @pytest.mark.parametrize("text, expected", [
         ("Thank you.", True), ("you", True), ("Thanks for watching!", True), ("Oh. Thank you.", True),
