@@ -142,7 +142,7 @@ def is_stock_phrase(text: str) -> bool:
     punctuation and filler ("Oh. Thank you.", "Thank you. Thank you."). Filler alone isn't."""
     found = False
     for sentence in re.split(r"[.!?]+", (text or "").lower()):
-        words = re.findall(r"[a-z']+", sentence)
+        words = re.findall(r"[a-z0-9']+", sentence)  # digits are content: "42. Thank you." stays
         while words and words[0] in _LEADING_FILLERS:
             words = words[1:]
         if not words:

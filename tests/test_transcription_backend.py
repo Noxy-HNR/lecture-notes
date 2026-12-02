@@ -207,7 +207,8 @@ class TestCohereFailureGuards:
         ("Yeah. you", True), ("THANK YOU VERY MUCH", True), ("Okay.", False), ("Oh.", False),
         ("Thank you, see you Thursday.", False), ("I'm sorry.", False), ("", False),
         ("Good luck. Thank you.", False), ("Thank you. Thank you.", True), ("Oh. Okay.", False),
-        ("Thank you. And so the cell divides.", False),
+        ("Thank you. And so the cell divides.", False), ("42. Thank you.", False),
+        ("Thank you, 42.", False), ("Thank you 2", False),
     ])
     def test_stock_phrase_matching(self, text, expected):
         assert transcribe.is_stock_phrase(text) is expected
