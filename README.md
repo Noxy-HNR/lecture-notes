@@ -649,6 +649,15 @@ The app is currently tuned for accuracy over live-update frequency:
   penalty was tried first and rejected because it also changed correct words. The
   diagnostics dashboard's **Transcript guard** tile counts both kinds for the session,
   and each time the guard acts it logs an event naming the minute of audio affected.
+  A third guard (`is_quiet_stock_phrase`, added 2026-12-02) handles a quiet room that is
+  *not* digital silence: 16 minutes of a quiet library (~0.004 RMS, above the 0.002
+  dead-mic gate) came back as "Thank you." six times and nothing else, often after the
+  loop guard re-decoded a looping piece, and past sessions held 307 lone "Thank you."
+  pieces. A piece is dropped only when its whole text is a stock phrase ("Thank you.",
+  "you", "Thanks for watching!"…) and 90% of its half-second slices are under 0.025 RMS,
+  well below lecture speech (0.04-0.07). Re-running the library recording dropped all
+  six; re-running the full 71-minute BIOL 1440 lecture of 2026-12-01 dropped nothing and
+  kept all 8824 words. Dropped phrases count as silent pieces on the guard tile.
 - **Frozen-audio watchdog** (`CaptureWatchdog` in `src/main.py`): after the laptop slept
   during HLTH 1320 (2026-09-16), the Windows audio call never returned and the recorder
   ran for four hours capturing nothing, with no warning. Now, if no audio arrives for 10

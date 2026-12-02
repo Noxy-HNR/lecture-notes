@@ -81,9 +81,10 @@ def start_dependency_preparation() -> Future:
         return _dependency_future
 
 # --- Cohere failure guards -------------------------------------------------------------
-# Two failures seen live in CHEM 1450 on 2026-09-14, then reproduced deterministically in a
-# quiet-window benchmark. Neither changes the tuned decoding above: a piece that passes both
-# checks keeps exactly the text the normal decode produced.
+# The first two failures were seen live in CHEM 1450 on 2026-09-14, then reproduced
+# deterministically in a quiet-window benchmark; the third is described below its constants.
+# None changes the tuned decoding above: a piece that passes every check keeps exactly the
+# text the normal decode produced.
 #
 #  1. Digital silence (a muted mic or dropout) comes back as invented sentences: "The world
 #     is a very important part of the world." six times over, for pieces that were 100%
@@ -107,12 +108,65 @@ SINGLE_WORD_REPEAT_LIMIT = 10     # "no, no, no" is speech; ten in a row isn't
 MAX_WORDS_PER_SECOND = 8.0        # fast lecturers speak ~3-4; the live loop produced 23
 REPAIR_SUB_PIECE_SECONDS = 10.0
 
+#  3. Quiet room audio that is NOT digital silence (a library, a hall before class) comes back
+#     as a stock phrase: 16 min of a quiet library on 2026-12-02 gave "Thank you." six times
+#     and nothing else, and past sessions hold 307 lone "Thank you." pieces, 39 "you" and 4
+#     "Thanks for watching!". Those pieces sat at 0.003-0.005 RMS - above the 0.002 dead-mic
+#     gate, so guard 1 lets them through. A piece is dropped only when its WHOLE text is one
+#     of these phrases AND it is quiet throughout: the loudest QUIET_PIECE_PERCENTILE of its
+#     half-second slices stays under QUIET_PIECE_RMS. The hallucinated pieces measured
+#     0.003-0.010 there; lecture speech measured 0.04-0.07 per second, so a piece with a
+#     lecturer talking in it is never touched, and any piece with more text than the phrase
+#     is kept as it is. A real "thank you" said into an otherwise quiet piece is dropped too,
+#     which costs the notes nothing.
+QUIET_PIECE_RMS = 0.025
+QUIET_PIECE_PERCENTILE = 90
+QUIET_SLICE_SECONDS = 0.5
+STOCK_PHRASES = frozenset({
+    "thank you", "thank you very much", "thank you so much", "thanks", "thanks a lot",
+    "thanks for watching", "thank you for watching", "thank you for listening",
+    "please subscribe", "you", "bye", "bye bye", "goodbye",
+})
+_LEADING_FILLERS = frozenset({"oh", "ok", "okay", "yes", "yeah", "so", "well", "um", "uh"})
+
 
 def is_silent_audio(samples, sample_rate: int) -> bool:
     """True if every SILENCE_SLICE_SECONDS slice is below SILENT_PIECE_RMS (or it's empty)."""
     step = max(1, int(SILENCE_SLICE_SECONDS * sample_rate))
     return all(float(np.sqrt(np.mean(np.square(samples[i:i + step], dtype=np.float64)))) < SILENT_PIECE_RMS
                for i in range(0, len(samples), step))
+
+
+def is_stock_phrase(text: str) -> bool:
+    """True if the whole text is made of STOCK_PHRASES, sentence by sentence, ignoring case,
+    punctuation and filler ("Oh. Thank you.", "Thank you. Thank you."). Filler alone isn't."""
+    found = False
+    for sentence in re.split(r"[.!?]+", (text or "").lower()):
+        words = re.findall(r"[a-z']+", sentence)
+        while words and words[0] in _LEADING_FILLERS:
+            words = words[1:]
+        if not words:
+            continue
+        if " ".join(words) not in STOCK_PHRASES:
+            return False
+        found = True
+    return found
+
+
+def is_quiet_audio(samples, sample_rate: int) -> bool:
+    """True if no real speech is in the piece: the QUIET_PIECE_PERCENTILE-th percentile of its
+    half-second slice levels is under QUIET_PIECE_RMS, so one cough or bump doesn't count."""
+    step = max(1, int(QUIET_SLICE_SECONDS * sample_rate))
+    slices = [samples[i:i + step] for i in range(0, len(samples), step)]
+    if not slices:
+        return True
+    rms = [float(np.sqrt(np.mean(np.square(s, dtype=np.float64)))) for s in slices]
+    return float(np.percentile(rms, QUIET_PIECE_PERCENTILE)) < QUIET_PIECE_RMS
+
+
+def is_quiet_stock_phrase(text: str, samples, sample_rate: int) -> bool:
+    """Guard 3: a stock phrase the model invented for a quiet stretch with no speech in it."""
+    return is_stock_phrase(text) and is_quiet_audio(samples, sample_rate)
 
 
 def _longest_repeats_by_phrase_length(text: str, max_words: int = 20) -> dict[int, int]:
@@ -216,14 +270,20 @@ class _CohereBackend:
             piece_samples = [len(audio)]
         texts = self._decode(audio, sample_rate, piece_samples=piece_samples)
         if len(texts) != len(piece_samples):
-            text = " ".join(t.strip() for t in texts if t and t.strip())
+            texts = [t.strip() for t in texts if t and t.strip()]
+            if any(is_stock_phrase(t) for t in texts) and is_quiet_audio(audio, sample_rate):
+                kept = [t for t in texts if not is_stock_phrase(t)]  # piece times unknown: judge the window
+                self.silent_pieces += len(texts) - len(kept)
+                texts = kept
+            text = " ".join(texts)
             return [{"text": text, "start": 0.0, "end": len(audio) / sample_rate}] if text else []
         return segments_from_pieces(self._guard_pieces(audio, sample_rate, texts, piece_samples),
                                     piece_samples, sample_rate)
 
     def _guard_pieces(self, audio, sample_rate, texts, piece_samples):
-        """Applies the two failure guards (see SILENT_PIECE_RMS and REPEAT_LIMIT) piece by
-        piece. A piece that passes keeps exactly the text the normal decode produced."""
+        """Applies the three failure guards (see SILENT_PIECE_RMS, REPEAT_LIMIT and
+        QUIET_PIECE_RMS) piece by piece. A piece that passes keeps exactly the text the normal
+        decode produced. A dropped stock phrase counts as a silent piece in diagnostics."""
         guarded, cursor = [], 0
         for text, n in zip(texts, piece_samples):
             piece, cursor = audio[cursor:cursor + n], cursor + n
@@ -243,6 +303,13 @@ class _CohereBackend:
                     if sub_text and not looks_degenerate(sub_text, len(sub) / sample_rate):
                         parts.append(sub_text)
                 text = " ".join(parts)
+                if text and is_quiet_stock_phrase(text, piece, sample_rate):
+                    # The quiet library's loops came back from the re-decode as "Thank you."
+                    self.silent_pieces += 1
+                    text = ""
+            elif is_quiet_stock_phrase(text, piece, sample_rate):
+                self.silent_pieces += 1
+                text = ""
             guarded.append(text)
         return guarded
 

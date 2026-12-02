@@ -162,6 +162,56 @@ class TestCohereFailureGuards:
     def test_degenerate_thresholds(self, text, seconds, expected):
         assert transcribe.looks_degenerate(text, seconds) is expected
 
+    def test_quiet_room_stock_phrase_is_dropped(self):
+        # 2026-12-02: a quiet library (~0.004 RMS, above the 0.002 dead-mic gate) came back as
+        # "Thank you." in piece after piece, with nothing said.
+        library = np.full(30 * self.SR, 0.004, dtype=np.float32)
+        window = np.concatenate([library, _speech(20.0)])
+        backend = self._backend(["Thank you.", "Nitrogen is blue."], [30, 20])
+        segments = backend.transcribe(window, self.SR)
+        assert [(s["text"], s["start"], s["end"]) for s in segments] == [("Nitrogen is blue.", 30.0, 50.0)]
+        assert backend.silent_pieces == 1 and backend.decode_calls == [50.0]
+
+    def test_quiet_loop_repaired_into_a_stock_phrase_is_dropped(self):
+        # 2026-12-02: the library's loops ("The world is a very important part of the world...")
+        # were re-decoded by guard 2 and came back as "Thank you."
+        backend = self._backend(["The world is a very important part of the world. " * 6], [30],
+                                repair_texts=["Thank you.", "", "Thank you."])
+        assert backend.transcribe(np.full(30 * self.SR, 0.0033, dtype=np.float32), self.SR) == []
+        assert backend.repaired_pieces == 1 and backend.silent_pieces == 1
+
+    def test_stock_phrase_said_over_speech_is_kept(self):
+        backend = self._backend(["Thank you."], [20])
+        assert [s["text"] for s in backend.transcribe(_speech(20.0), self.SR)] == ["Thank you."]
+        assert backend.silent_pieces == 0
+
+    def test_quiet_piece_with_real_words_is_kept(self):
+        backend = self._backend(["Thank you, see you on Thursday."], [30])
+        quiet = np.full(30 * self.SR, 0.004, dtype=np.float32)
+        assert [s["text"] for s in backend.transcribe(quiet, self.SR)] == ["Thank you, see you on Thursday."]
+
+    def test_one_bump_does_not_make_a_quiet_piece_loud(self):
+        piece = np.full(30 * self.SR, 0.004, dtype=np.float32)
+        piece[5 * self.SR:6 * self.SR] = 0.12  # a cough: 1 s of 30
+        assert transcribe.is_quiet_audio(piece, self.SR)
+        piece[5 * self.SR:15 * self.SR] = 0.05  # 10 s of talking
+        assert not transcribe.is_quiet_audio(piece, self.SR)
+
+    def test_unsplit_window_stock_phrase_is_dropped_when_quiet(self):
+        backend = self._backend(["Thank you.", "you"], [30, 30])
+        backend._piece_lengths = lambda samples: [len(samples)]  # count mismatch -> one segment
+        assert backend.transcribe(np.full(60 * self.SR, 0.004, dtype=np.float32), self.SR) == []
+
+    @pytest.mark.parametrize("text, expected", [
+        ("Thank you.", True), ("you", True), ("Thanks for watching!", True), ("Oh. Thank you.", True),
+        ("Yeah. you", True), ("THANK YOU VERY MUCH", True), ("Okay.", False), ("Oh.", False),
+        ("Thank you, see you Thursday.", False), ("I'm sorry.", False), ("", False),
+        ("Good luck. Thank you.", False), ("Thank you. Thank you.", True), ("Oh. Okay.", False),
+        ("Thank you. And so the cell divides.", False),
+    ])
+    def test_stock_phrase_matching(self, text, expected):
+        assert transcribe.is_stock_phrase(text) is expected
+
     def test_silence_check_looks_at_slices(self):
         mostly_zero = np.zeros(30 * self.SR, dtype=np.float32)
         mostly_zero[10 * self.SR:12 * self.SR] = 0.1  # 2s of sound inside 30s of zeros
