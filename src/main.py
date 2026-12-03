@@ -63,6 +63,8 @@ import soundfile as sf
 import console_colors as c
 import keep_awake
 import lid_watch
+import lid_override
+import quick_save
 import mic_mute
 import telemetry as telemetry_module
 
@@ -1329,6 +1331,25 @@ def list_session_backups():
         print(c.dim(f"    --resume \"{wav_path if wav_path.exists() else raw_path}\""))
 
 
+def resume_command(recording) -> str:
+    return f'python src/main.py --resume "{recording}"'
+
+
+def announce_unfinished_sessions() -> None:
+    """Recordings that stopped before their final notes save (the laptop powered off or the
+    recorder crashed), with the exact command that rebuilds each one's notes."""
+    try:
+        unfinished = quick_save.unfinished_sessions(STATE_DIR)
+    except Exception:
+        return
+    for stem, recording in unfinished:
+        print(c.warning(f"{stem} stopped before its final notes save, so the end of that lecture "
+                         "may be missing from the notes. Rebuild them with:"))
+        print(c.info(f"  {resume_command(recording)}"))
+    if unfinished:
+        print()
+
+
 def start_after_lecture_cleanup(class_code: str, session_id: str, formatting_mode: str) -> None:
     """Hands the after-lecture cleanup to repair.py in its own process, so it never delays this
     window closing: in "auto" mode the lecture's uncertain spots are resolved and any lecture
@@ -1659,6 +1680,7 @@ def run_resume(target: str, args):
                                           session_date, mode=formatting_mode,
                                           session_id=wav_path.stem, replace_session=True)
     print(c.success(f"Recovered transcript formatted and saved (method: {method})."))
+    quick_save.mark_final_save_done(wav_path)  # the next launch stops pointing at this session
 
     if formatting_mode == "auto" and notes.cli_available():
         print(c.info("Condensing recovered notes against any earlier autosaves from the same date..."))
@@ -1794,6 +1816,10 @@ def run():
     import alignment
     alignment.MODE = args.word_alignment
     diarize.ENABLED = args.diarize  # opt-in; see diarize.py for why it's off by default
+    # A recorder that crashed while holding the lid-close action leaves it at "Do nothing".
+    restored = lid_override.restore_after_crash()
+    if restored:
+        print(c.warning(restored))
 
     if args.list:
         for code, title in sched.list_all_classes():
@@ -1833,6 +1859,8 @@ def run():
         batching.resolve_minutes(args.battery_batching, LAST_CHOICES_PATH)  # a bad value fails here, before recording
     except ValueError as error:
         parser.error(str(error))
+
+    announce_unfinished_sessions()
 
     # Listening starts before the first question is asked, so a lecture that is already under
     # way isn't lost while the menu is on screen. Choosing anything but Record drops it.
@@ -2133,18 +2161,45 @@ def run():
     stop_requested = stop_request.requested
     previous_sigint = signal.signal(signal.SIGINT, stop_request.handle)
     # Closing the lid ends the lecture the same way Ctrl+C does: stop, transcribe what's left, save.
-    # The sleep block (keep_awake) stays on until the whole save is done, so a lid-close can't
-    # freeze the laptop halfway through writing the notes. Lessons being built are separate
-    # processes with their own sleep block, so they keep going.
+    # Windows never lets an app veto a lid action, so while recording the lid-close action is
+    # set to "Do nothing" (lid_override.py) and the sleep block (keep_awake) stays on until the
+    # whole save is done. Then the user's lid setting comes back and, if the lid is still
+    # closed, the laptop sleeps, hibernates or shuts down the way they set it. Lessons being
+    # built are separate processes with their own sleep block, so they keep going.
+    lid_events = {"closed_while_held": False}
+
     def _lid_closed():
+        held = lid_hold is not None and lid_hold.engaged
+        lid_events["closed_while_held"] = lid_events["closed_while_held"] or held
+        if stop_request.requested.is_set():
+            message = ("Laptop lid closed - your notes are still saving; the laptop will follow "
+                       "your lid setting once they're done" if held else "Laptop lid closed")
+            tel.add_event("info", message)
+            return
         message = "Laptop lid closed - stopping the recording and saving your notes"
         print(c.warning("\n" + message))
         tel.add_event("warning", message)
         stop_request.handle(None, None)
 
-    lid = lid_watch.LidWatcher(_lid_closed)
+    def _lid_opened():
+        if lid_events["closed_while_held"]:
+            tel.add_event("info", "Laptop lid opened")
+
+    lid_hold = None
+    lid = lid_watch.LidWatcher(_lid_closed, _lid_opened)
     if lid.start():
-        tel.add_event("info", "Lid watch on: closing the lid will stop the recording and save the notes")
+        lid_hold = lid_override.LidOverride()
+        if lid_hold.engage():
+            tel.add_event("info", "Lid watch on: closing the lid stops the recording and saves the notes, "
+                                  "then the laptop sleeps or hibernates as usual")
+        elif lid_hold.original == (lid_override.DO_NOTHING, lid_override.DO_NOTHING):
+            tel.add_event("info", "Lid watch on: closing the lid will stop the recording and save the notes")
+        else:
+            message = (f"Couldn't take over the lid-close action ({lid_hold.problem}). Closing the lid may "
+                       "sleep the laptop before the notes are saved; stop the recording first.")
+            print(c.warning(message))
+            tel.add_event("warning", message)
+    quick_save.mark_final_save_pending(wav_path)
     silent_seconds = 0.0
     reported_discontinuities = 0
     dropout = DropoutMonitor(audio.SAMPLE_RATE,
@@ -2252,12 +2307,14 @@ def run():
     finally:
         try:
             shutdown_start = time.time()
+            notes_complete = True  # False when part of the lecture needs --resume; keeps its marker
             tel.mark_stopping()  # the dashboard stops offering Save/Stop; nothing reads commands now
 
             def _step(msg):
                 print(c.heading(f"[{time.time() - shutdown_start:5.1f}s] ") + c.info(msg))
 
-            lid.stop()
+            # The lid watch keeps running until the save is done: whether the lid is still
+            # closed then decides if the laptop sleeps afterwards.
             save_listener.stop()
 
             _step("Stopping audio capture...")
@@ -2284,12 +2341,14 @@ def run():
                     _step(f"Transcribing the {queued} queued window(s) (battery batching)...")
                 untranscribed = batcher.finish()
                 if untranscribed:
+                    notes_complete = False
                     message = (f"{untranscribed} audio window(s) could not be transcribed before stopping "
                                f"({batcher.note}). The audio is safe; run --resume \"{wav_path}\" later.")
                     print(c.error(message))
                     tel.add_event("error", message)
             transcription_worker.wait_idle()
             if transcription_worker.failures:
+                notes_complete = False
                 message = f'{len(transcription_worker.failures)} audio window(s) need recovery. Run --resume "{wav_path}" after this session.'
                 print(c.error(message))
                 tel.add_event('error', message)
@@ -2298,6 +2357,19 @@ def run():
                 _step("Waiting for a still-in-flight background autosave to finish...")
             save_worker.wait_idle()  # nothing below this point may run against the notes file
                                       # until every prior background autosave has actually written it
+
+            # Lid closed: the unformatted text goes into the notes now, before the slow steps
+            # below, in case the laptop loses power before the formatted save finishes.
+            if lid_events["closed_while_held"] and session.has_pending():
+                with session._lock:
+                    unsaved = " ".join(seg["text"] for seg in session.pending_segments)
+                if quick_save.write_draft(notes.notes_path(cls["code"]), cls["code"], cls["title"],
+                                          session.session_id, session_date, unsaved,
+                                          resume_hint=resume_command(wav_path)):
+                    _step("Lid closed: saved the unformatted transcript to the notes first.")
+                    tel.add_event("info", "Saved the unformatted end of the lecture to the notes; "
+                                          "formatting it now")
+            final_saved = True  # False once a final save fails; the draft and marker then stay
 
             import vocab
             import vocabulary_retry
@@ -2366,6 +2438,7 @@ def run():
                     if saved:
                         print(c.dim(f"  final save completed in {time.time() - save_start:.1f}s."))
                     else:
+                        final_saved = False
                         message = (f"The final notes save failed, so part of this lecture is not in the notes yet. "
                                    f"The transcript is safe in {raw_log_path}; rebuild the notes with "
                                    f'--resume "{wav_path}".')
@@ -2373,6 +2446,9 @@ def run():
                         tel.add_event("error", message)
                 else:
                     _step("Nothing pending to save (already flushed by the last autosave).")
+            if final_saved:
+                if quick_save.remove_draft(notes.notes_path(cls["code"]), session.session_id) and notes_complete:
+                    quick_save.mark_final_save_done(wav_path)
             session.close()
 
             elapsed_min = session.elapsed() / 60
@@ -2421,11 +2497,26 @@ def run():
             # Job Object is the backstop if the console is closed too abruptly for
             # this finally block or Python's atexit handlers to run.
             gpu_formatter.stop_server()
+            lid_closed_now = lid.state == lid_watch.LID_CLOSED
             lid.stop()
+            import power
+            lid_action = lid_override.settle(lid_hold, lid_closed_now, lid_events["closed_while_held"],
+                                             power.on_battery)
+            if lid_hold is not None and lid_hold.engaged:
+                print(c.error(f"Couldn't put your lid-close setting back ({lid_hold.problem}). "
+                              "It's put back the next time the recorder or dashboard starts."))
             keep_awake.allow_sleep()  # only now: a lid-close during the save must not suspend it
+            if lid_action != lid_override.DO_NOTHING:
+                name = lid_override.ACTION_NAMES[lid_action]
+                print(c.info(f"Lid is closed - the notes are saved, so the laptop will {name} now."))
+                tel.add_event("info", f"Notes saved with the lid closed: carrying out the lid action ({name})")
             tel.end_session()
             signal.signal(signal.SIGINT, previous_sigint)
             stop_request.close()
+            if lid_action != lid_override.DO_NOTHING:
+                outcome = lid_override.carry_out(lid_action)  # last: everything is written and restored
+                if "failed" in outcome:
+                    print(c.error(f"The lid action didn't work ({outcome}). The laptop is still on."))
 
 
 def _save(cls, session: Session, session_date, mode, note="", is_final=False,

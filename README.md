@@ -684,8 +684,8 @@ The app is currently tuned for accuracy over live-update frequency:
   and reconnects the microphone - retrying every 30 seconds while it stays silent and
   saying when audio is flowing again. A gap of 45+ seconds between checks is reported as
   "the computer was asleep or unresponsive from X to Y", so a missing stretch of lecture
-  is explained. Note that recording only prevents *idle* sleep: closing the lid or a dead
-  battery still sleeps the laptop.
+  is explained. Recording only prevents *idle* sleep by itself; closing the lid is handled
+  by the **Lid watch** below, and a dead battery still powers the laptop off.
 - **Mic signal-loss warning** (`DropoutMonitor` in `src/main.py`): a live mic never
   produces exact zeros, even in a silent room, so 3 seconds of exact zeros means the
   signal is gone (muted or disconnected) and nothing is being recorded. It warns in
@@ -801,6 +801,33 @@ theoretical hardening:
   the screen. Deliberately does NOT force the display to stay on - that would
   waste real battery for a 50+ minute lecture for no benefit, since the app
   doesn't need the screen on to keep recording in the background.
+- **Lid watch** (`src/lid_watch.py`, `src/lid_override.py`, `src/quick_save.py`): closing
+  the lid during a recording stops it and saves the notes, the same as Ctrl+C. Windows never
+  lets an app delay a lid action, and on 2026-12-03 (BIOL 1440) the lid action shut the
+  laptop down 20 seconds after the lid closed, before the final save; the notes had to be
+  rebuilt with `--resume`. So while a recording runs, the recorder holds the lid action
+  itself:
+  - At the start, your lid-close settings (plugged in and on battery) are saved to
+    `state/lid_override.json`, then both are set to **Do nothing** on the active power plan
+    with `powercfg`. No admin rights are needed. If they already do nothing, nothing changes.
+  - Closing the lid stops the recording. The unformatted end of the transcript goes into the
+    notes first, in a `<!-- quick-save:... -->` block, then the normal formatted save runs
+    and replaces it. The sleep block stays on the whole time.
+  - When the save is done (or has failed), your settings are put back. If the lid was closed
+    while they were held and is still closed, the laptop then does what you set for the
+    current power source: sleep, hibernate (or sleep, if hibernation is off), or shut down.
+    That includes closing the lid after pressing Stop, while the notes save. If you opened
+    the lid again before the save finished, nothing happens.
+  - Your settings are put back on every exit: the normal end, an error, Ctrl+C, closing the
+    recorder window, and Python's exit handlers. After a hard kill or power loss, the next
+    recorder or dashboard start puts them back, unless that recorder is still running, or you
+    changed the lid setting since.
+  - Each recording has a `state/<recording>.final_pending.json` marker until its final save
+    succeeds. If the recorder never got that far, the next launch prints the exact
+    `python src/main.py --resume "..."` command for that recording; resuming removes the marker.
+  - Plugged-in sleep on this laptop is Modern Standby (S0). Windows doesn't document what a
+    program's sleep request does there, so if `SetSuspendState` is refused the recorder turns
+    the display off instead, which is how Modern Standby normally starts.
 - **Silence detection** (`audio.is_silent`, used in `RollingTranscriber`): if
   a whole window is at/near total silence, it's skipped before ever reaching the
   model; silent pieces inside a window are dropped by the Cohere guard above.
@@ -930,6 +957,11 @@ recording, queued windows included, and `--list-sessions` shows how many were ne
 `--formatting local`), live preview captions (off on battery by default), and any browser or app
 rendering on the NVIDIA GPU. Word alignment and vocabulary retry still run at the end of the
 lecture, after the last batch.
+
+**Closing the lid on battery.** The queued batch, the final save and Claude's formatting all
+run before the laptop hibernates (see **Lid watch** above). On 2026-12-03 the batch took 10 s and
+the formatting about 27 s, so expect the laptop to stay on for up to a minute or two after the lid
+closes.
 
 **Fewer Claude launches on battery.** Whether or not batching is on, a mid-lecture save on
 battery proofreads and formats in one Claude call instead of two (`combine_proofread`). Each
