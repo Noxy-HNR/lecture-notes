@@ -94,6 +94,14 @@ class TestOverride:
         assert hold.restore()  # a second restore (atexit after the finally block) does nothing
         assert len(plan.calls) == calls
 
+    def test_a_half_restored_leftover_still_remembers_the_other_original(self, plan):
+        plan.values.update(ac=1, dc=0)  # an earlier restore died after the plugged-in write
+        lid_override.STATE_PATH.write_text(json.dumps({"scheme": SCHEME, "ac": 1, "dc": 2, "pid": 999999999}))
+        hold = lid_override.LidOverride()
+        assert hold.engage() and hold.original == (1, 2)
+        hold.restore()
+        assert plan.lid == (1, 2)
+
     def test_a_leftover_file_keeps_the_real_originals_instead_of_saving_do_nothing(self, plan):
         plan.values.update(ac=0, dc=0)  # what a crashed recorder left behind
         lid_override.STATE_PATH.write_text(json.dumps({"scheme": SCHEME, "ac": 1, "dc": 2, "pid": 999999999}))
@@ -165,6 +173,18 @@ class TestCrashRestore:
         plan.values.update(ac=1, dc=1)
         assert lid_override.restore_after_crash() is None
         assert plan.lid == (1, 1) and not lid_override.STATE_PATH.exists()
+
+    def test_a_partial_restore_is_finished_not_forgotten(self, plan):
+        self._leave(plan)
+        plan.values.update(ac=3)  # the plugged-in value went back; the battery write failed
+        assert "hibernate" in lid_override.restore_after_crash()
+        assert plan.lid == (3, 2) and not lid_override.STATE_PATH.exists()
+
+    def test_a_user_change_on_one_source_is_kept_and_the_other_restored(self, plan):
+        self._leave(plan)
+        plan.values.update(dc=1)  # the user picked Sleep on battery since
+        lid_override.restore_after_crash()
+        assert plan.lid == (3, 1)
 
     def test_an_unreadable_file_is_removed_with_a_warning(self, plan):
         lid_override.STATE_PATH.write_text("{not json")

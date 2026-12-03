@@ -129,13 +129,21 @@ def _read_saved(path):
     return saved
 
 
+def merge_saved(current, saved):
+    """The (plugged-in, battery) pair to restore: the saved value wherever the plan still holds
+    this module's "Do nothing", and the current value wherever it holds anything else."""
+    return tuple(was if now == DO_NOTHING else now for now, was in zip(current, saved))
+
+
 def restore_after_crash(state_path=None):
     """Puts back lid actions a previous recorder left at "Do nothing" (a crash, a hard kill or
     a power loss), and deletes the saved file. Returns a message for the user, or None.
 
-    Leaves everything alone while the recorder that wrote the file is still running. Writes
-    the saved values only if the plan still holds "Do nothing" for both: if the user changed
-    the lid action since, their newer choice stays."""
+    Leaves everything alone while the recorder that wrote the file is still running. Each power
+    source is handled on its own: one still at "Do nothing" gets its saved value back, and one
+    holding anything else keeps it. That is either the user's newer choice or a value an earlier
+    restore already put back before failing on the other source (a crash between the two
+    writes, say), so a partial restore is finished instead of losing the saved value."""
     path = Path(state_path or STATE_PATH)
     if not path.exists():
         return None
@@ -150,14 +158,15 @@ def restore_after_crash(state_path=None):
     current = read_lid_actions(scheme)
     if current is None:
         return None  # can't tell what's set now; try again next start
-    if current != (DO_NOTHING, DO_NOTHING):
+    wanted = merge_saved(current, (saved["ac"], saved["dc"]))
+    if wanted == current:
         path.unlink(missing_ok=True)
         return None
-    if not write_lid_actions(scheme, saved["ac"], saved["dc"]):
+    if not write_lid_actions(scheme, *wanted):
         return None  # keep the file; the next start tries again
     path.unlink(missing_ok=True)
-    return (f"Restored your lid-close setting (plugged in: {ACTION_NAMES.get(saved['ac'], saved['ac'])}, "
-            f"on battery: {ACTION_NAMES.get(saved['dc'], saved['dc'])}). The last recording ended "
+    return (f"Restored your lid-close setting (plugged in: {ACTION_NAMES.get(wanted[0], wanted[0])}, "
+            f"on battery: {ACTION_NAMES.get(wanted[1], wanted[1])}). The last recording ended "
             "without putting it back.")
 
 
@@ -195,9 +204,8 @@ class LidOverride:
             if current is None:
                 self.problem = "couldn't read the lid-close setting (powercfg failed)"
                 return False
-            if leftover and current != (DO_NOTHING, DO_NOTHING):
-                leftover = None  # the user changed the setting since; theirs is the newer choice
-            original = (leftover["ac"], leftover["dc"]) if leftover else current
+            # Per power source, as in restore_after_crash: "Do nothing" now means the saved value.
+            original = merge_saved(current, (leftover["ac"], leftover["dc"])) if leftover else current
             self.scheme, self.original = scheme, original
             if original == (DO_NOTHING, DO_NOTHING):
                 self.state_path.unlink(missing_ok=True)
