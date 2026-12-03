@@ -22,6 +22,9 @@ in notes/.revisions (storage.atomic_write), and is refused while a lecture is re
 Claude only ever writes here through the subscription CLI (or the API key, if set); the
 local model is never used for repairs, since its result would only be thrown away.
 """
+import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # before numpy: it reserves ~30 MB per CPU thread (0.6 GB here); nothing in the app needs BLAS threads
+
 import argparse
 import hashlib
 import json

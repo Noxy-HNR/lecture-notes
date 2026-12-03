@@ -15,6 +15,9 @@ entirely on its own, and diagnostics just shows the last session's final state.
 Everything is served from this machine with no CDN or external assets, so it works with
 no internet - same constraint the rest of the app is built around.
 """
+import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # before numpy: it reserves ~30 MB per CPU thread (0.6 GB here); nothing in the app needs BLAS threads
+
 import argparse
 import html
 import json

@@ -259,6 +259,17 @@ Stage durations (without transcript text) are appended to `state/performance.jso
 They include audio reads, transcription windows, Cohere preprocessing/inference,
 proofreading, formatting calls, and Word export.
 
+**Memory.** Each program the app starts (`main`, `dashboard`, `lessons`, `repair`,
+`streaming_worker`) sets `OPENBLAS_NUM_THREADS=1` before anything imports numpy. Unset,
+numpy's OpenBLAS reserves ~30 MB per CPU thread as it loads: 0.6 GB of reserved memory
+per process on the 20-thread MSI laptop, and nothing here does BLAS-heavy math. Measured
+2026-12-02 for the recorder's reserved (private) memory, in steps: numpy 0.6 → 0.02 GB;
+`import torch` +0.8 GB; CUDA context +0.3 GB (PyTorch's lazy CUDA module loading is
+already the default; forcing `EAGER` costs +5.5 GB); the loaded model +4.1 GB, which is
+its 3.85 GB of VRAM counted against the process by Windows; the first windows +1.6 GB of
+CUDA libraries loading on first use. Turning the decoder's CUDA graphs off did not help
+(+1.8 GB and 30% slower), so they stay on.
+
 `tools/quality_benchmark.py` supports `format` comparisons on a saved transcript
 and `accuracy` comparisons on a JSON list of audio cases. It refuses to run while
 the recorder is open. Pass `--output` with a new report filename. Formatting uses
