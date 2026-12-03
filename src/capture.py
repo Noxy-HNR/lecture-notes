@@ -136,6 +136,8 @@ class CaptureThread:
         self.started_at = None
         self.last_audio_at = None  # wall-clock time the device last delivered a block
         self.discontinuities = 0  # WASAPI reported gaps; not a duration estimate
+        self.gap_times = []       # wall-clock time of each of them (appended by the capture thread)
+        self.priority = ""        # what audio.prioritize_capture_thread managed, for Diagnostics
         self._startup_ready = threading.Event()
         self._startup_lock = threading.Lock()
         self._startup_parts = []
@@ -288,10 +290,17 @@ class CaptureThread:
         return errors
 
     def _run(self):
-        with audio.count_discontinuities(self._count_discontinuity):
-            self._capture_loop()
+        task, self.priority = audio.prioritize_capture_thread()
+        try:
+            with audio.count_discontinuities(self._count_discontinuity):
+                self._capture_loop()
+        finally:
+            audio.restore_capture_thread(task)
 
     def _count_discontinuity(self):
+        # Called from inside the first read after the stall that lost the audio, so the time
+        # is when capture got going again: the gap ends here.
+        self.gap_times.append(time.time())
         self.discontinuities += 1
 
     def _capture_loop(self):

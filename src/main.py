@@ -53,6 +53,7 @@ import numpy as np
 import schedule as sched
 import audio
 import capture as capture_module
+import capture_gaps
 import transcribe
 import batching
 import notes
@@ -87,6 +88,10 @@ AUTOSAVE_EVERY_SECONDS = 5 * 60  # flush partial notes periodically, not just at
 FINAL_SAVE_ATTEMPTS = 3
 FINAL_SAVE_RETRY_SECONDS = 2.0
 CAPTION_POWER_CHECK_SECONDS = 30  # --captions auto follows plugging in and unplugging
+# The recording WAV's header is brought up to date at most this often (it was every 0.5 s
+# block). The samples themselves reach the OS on every write; a reader of the file
+# (read_audio) flushes first whenever it needs frames newer than the last flush.
+WAV_FLUSH_SECONDS = 2.0
 
 # Silence gate granularity: a long window is only skipped if every slice of this length is
 # silent, so 110s of dead air around 10s of speech still gets transcribed.
@@ -758,6 +763,8 @@ class CaptureWatchdog:
             self.capture.start()
         self.restarts = 0
         self._retired_discontinuities = 0
+        self._retired_gap_times = []
+        self._gap_times_taken = 0  # how many of the current capture's gap_times were handed out
         self._last_check = clock()
         self._last_restart = None
         self._reconnecting = False
@@ -765,6 +772,15 @@ class CaptureWatchdog:
     @property
     def discontinuities(self):
         return self._retired_discontinuities + getattr(self.capture, "discontinuities", 0)
+
+    def take_gap_times(self) -> list:
+        """Times of the gaps reported since the last call, across reconnects, oldest first."""
+        current = getattr(self.capture, "gap_times", [])
+        end = len(current)  # first: the capture thread may append while this runs
+        fresh = self._retired_gap_times + current[self._gap_times_taken:end]
+        self._gap_times_taken = end
+        self._retired_gap_times = []
+        return fresh
 
     def check(self) -> tuple[list[tuple[str, str]], "np.ndarray | None"]:
         """(messages to show as (level, text), audio recovered from an abandoned capture)."""
@@ -787,7 +803,9 @@ class CaptureWatchdog:
                                       f"the audio device stopped responding (this can happen after sleep). "
                                       f"Reconnecting..."))
             self._retired_discontinuities += getattr(self.capture, "discontinuities", 0)
-            recovered = self.capture.abandon()
+            recovered = self.capture.abandon()  # first, so its thread adds no gaps after they're collected
+            self._retired_gap_times += getattr(self.capture, "gap_times", [])[self._gap_times_taken:]
+            self._gap_times_taken = 0
             self.capture = self._make_capture()
             self.capture.start()
             self.restarts += 1
@@ -830,6 +848,8 @@ class Session:
         self.session_id = wav_path.stem
         self.segments_path = wav_path.with_name(wav_path.stem + "_segments.jsonl")
         self.total_frames = 0
+        self._flushed_at = time.monotonic()
+        self._flushed_frames = 0
         self.last_save_frame = 0
         self.last_save_elapsed = 0.0
         self.pending_segments = []  # [{"start","end","text"}] since the last save - cleared on save
@@ -841,28 +861,50 @@ class Session:
         return time.time() - self.session_start
 
     def flush(self):
-        self._sf.flush()
+        with self._lock:
+            self._flush_locked()
 
     def has_pending(self) -> bool:
         with self._lock:
             return bool(self.pending_segments)
 
     def persist_audio(self, block):
+        """Runs on the capture thread, so it must stay quick: anything it waits for is time
+        the audio device's buffer (audio.BUFFER_SECONDS) has to cover."""
         with self._lock:
             offset = self.total_frames
-            self._sf.write(block)
-            self._sf.flush()  # update the WAV header as well as the samples
+            self._sf.write(block)  # reaches the OS straight away: a crash of this process can't lose it
             self.total_frames += len(block)
+            now = time.monotonic()
+            if now - self._flushed_at >= WAV_FLUSH_SECONDS:
+                self._flush_locked(now)
             return PersistedBlock(self.read_audio, offset, len(block))
 
+    def _flush_locked(self, now=None):
+        self._sf.flush()  # update the WAV header as well as the samples
+        self._flushed_at = time.monotonic() if now is None else now
+        self._flushed_frames = self.total_frames
+
     def read_audio(self, offset, frames):
+        # Only the flush holds the lock. The read itself doesn't: a battery batch reads a whole
+        # 120 s window, and while it held the lock the capture thread couldn't write its next
+        # block, which is exactly the kind of stall that loses audio. The frames asked for are
+        # already written, and nothing ever rewrites them.
         with self._lock:
-            with sf.SoundFile(str(self.wav_path)) as source:
-                source.seek(offset)
-                result = source.read(frames, dtype="float32")
+            if offset + frames > self._flushed_frames and not self._sf.closed:
+                self._flush_locked()
+        result = self._read_wav(offset, frames)
+        if len(result) != frames:
+            with self._lock:  # read while a header update was half done: once more, undisturbed
+                result = self._read_wav(offset, frames)
         if len(result) != frames:
             raise IOError("Audio backup is shorter than the queued chunk")
         return result
+
+    def _read_wav(self, offset, frames):
+        with sf.SoundFile(str(self.wav_path)) as source:
+            source.seek(offset)
+            return source.read(frames, dtype="float32")
 
     def record_segments(self, segments, chunk_offset):
         with self._lock:
@@ -955,7 +997,8 @@ class Session:
             self.pending_segments = []
 
         if run_diarization and diarize.available() and window_end_frame > window_start_frame:
-            self._sf.flush()
+            with self._lock:
+                self._flush_locked()
             clip_path = self.wav_path.with_name(self.wav_path.stem + "_clip.wav")
             try:
                 with sf.SoundFile(str(self.wav_path), mode="r") as full:
@@ -1303,6 +1346,7 @@ def list_session_backups():
         print("No session backups found in state/.")
         return
     print(c.heading("Session backups available to resume (most recent first):\n"))
+    gap_summaries = capture_gaps.summaries()
     for backup in backups:
         try:
             raw_path, wav_path, class_code, _ = _resume_backup_paths(backup)
@@ -1325,6 +1369,9 @@ def list_session_backups():
         queued = _queued_window_count(wav_path)
         if queued:
             audio_note += c.warning(f", {queued} window(s) never transcribed (battery batching)")
+        gaps = gap_summaries.get(wav_path.stem, {}).get("gaps")
+        if gaps:
+            audio_note += c.warning(f", {gaps} capture gap(s) (state/capture_gaps.jsonl)")
         print(f"  {class_code:<16} {when:<12} {audio_note}")
         print(c.dim(f"    --resume \"{wav_path if wav_path.exists() else raw_path}\""))
 
@@ -2147,6 +2194,7 @@ def run():
         tel.add_event("info", "Lid watch on: closing the lid will stop the recording and save the notes")
     silent_seconds = 0.0
     reported_discontinuities = 0
+    reported_priority = ""
     dropout = DropoutMonitor(audio.SAMPLE_RATE,
                              muted_check=getattr(mic_mute, "is_muted", None) if source == "mic" else None)
     try:
@@ -2167,11 +2215,21 @@ def run():
                 tel.add_event(level, message)
             tel.update(audio_stalled_seconds=round(capture.seconds_since_audio(), 1))
             discontinuities = watchdog.discontinuities
+            gap_entries = capture_gaps.record_gaps(session.session_id, watchdog.take_gap_times(),
+                                                   session.session_start)
             if discontinuities > reported_discontinuities:
+                where = capture_gaps.describe(gap_entries)
                 tel.add_event("warning", f"Audio device reported {discontinuities - reported_discontinuities} "
-                                         "capture gap(s); the amount of missing audio is unknown.")
+                                         f"capture gap(s){' ' + where if where else ''}; Windows doesn't say how "
+                                         "much audio was missed (usually a fraction of a second).")
                 reported_discontinuities = discontinuities
-            tel.update(capture_discontinuities=discontinuities)
+            priority = getattr(capture, "priority", "")
+            if priority and priority != reported_priority:
+                # Said once per capture: "audio priority (MMCSS), no power throttling" when it worked.
+                refused = "no audio priority" in priority or "unchanged" in priority
+                tel.add_event("warning" if refused else "info", f"Audio capture thread: {priority}")
+                reported_priority = priority
+            tel.update(capture_discontinuities=discontinuities, capture_priority=priority)
             if (args.captions == 'auto' and captions_available
                     and time.monotonic() - caption_power_checked >= CAPTION_POWER_CHECK_SECONDS):
                 caption_power_checked = time.monotonic()
@@ -2266,6 +2324,14 @@ def run():
                 caption_holder['worker'].close()
                 caption_holder['worker'] = None
             print(c.dim("  capture thread stopped."))
+            # Logged now, before the slow part of shutdown, so it survives a stop that never finishes.
+            capture_gaps.record_gaps(session.session_id, watchdog.take_gap_times(), session.session_start)
+            gap_summary = capture_gaps.record_summary(session.session_id, watchdog.discontinuities,
+                                                      session.total_frames / audio.SAMPLE_RATE,
+                                                      time.time() - session.session_start)
+            if gap_summary["gaps"]:
+                print(c.warning(f"  {gap_summary['gaps']} capture gap(s) this lecture; times in "
+                                f"{capture_gaps.LOG_PATH}"))
 
             # Drain any chunks still queued for background transcription before touching
             # `transcriber` directly below (tail-audio processing) or reading

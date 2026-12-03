@@ -59,6 +59,9 @@ def isolate_live_state_files(tmp_path_factory):
     repair._spawn_detached = lambda extra: None
     import archive
     archive.STATE_DIR = state
+    # Every lecture's capture gaps, kept for comparing lectures: never fake ones from a test.
+    import capture_gaps
+    capture_gaps.LOG_PATH = state / "capture_gaps.jsonl"
     import dashboard
     dashboard.start_auto_repair = lambda: None
     yield
