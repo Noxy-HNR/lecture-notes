@@ -64,6 +64,15 @@ def isolate_live_state_files(tmp_path_factory):
     capture_gaps.LOG_PATH = state / "capture_gaps.jsonl"
     import dashboard
     dashboard.start_auto_repair = lambda: None
+    # Recorder tests start a real lid watch on this laptop. Nothing may change the real lid-close
+    # setting, sleep, hibernate or shut down: powercfg and the power calls are replaced for the
+    # whole run with fakes that refuse (tests that need them set their own).
+    import lid_override
+    lid_override.STATE_PATH = state / "lid_override.json"
+    lid_override.run = lambda args: (1, "powercfg is disabled in tests")
+    lid_override.suspend = lambda hibernate: pytest.fail("a test tried to sleep the PC")
+    lid_override.shut_down = lambda: pytest.fail("a test tried to shut down the PC")
+    lid_override.hibernate_available = lambda: False
     yield
 
 

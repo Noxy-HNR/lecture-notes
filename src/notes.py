@@ -19,6 +19,7 @@ from pathlib import Path
 from storage import atomic_write, update_session, session_bounds, session_markers, dedupe_day_headings
 import gpu_formatter
 import local_formatter
+import quick_save
 import vocab as vocab_module
 
 NOTES_DIR = Path(__file__).resolve().parent.parent / "notes"
@@ -518,7 +519,9 @@ def format_and_save(class_code: str, class_title: str, transcript: str,
         return notes_path(class_code), "none"
 
     existing = _read_existing(class_code)
-    prior_tail = existing[-TAIL_CONTEXT_CHARS:] if existing else ""
+    # A lid-close draft (quick_save.py) is this same transcript unformatted; shown as "previous
+    # notes, do not repeat" it could make the formatter drop the text it's meant to format.
+    prior_tail = quick_save.without_drafts(existing)[-TAIL_CONTEXT_CHARS:] if existing else ""
 
     section = None
     method = None

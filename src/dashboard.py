@@ -895,6 +895,15 @@ def start_auto_repair():
 
 def serve(port: int = DEFAULT_PORT, open_browser: bool = True):
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    try:
+        # A recorder that crashed while holding the lid-close action left it at "Do nothing".
+        # Left alone while that recorder is still running (the dashboard can open mid-lecture).
+        import lid_override
+        restored = lid_override.restore_after_crash()
+        if restored:
+            print(restored)
+    except Exception:
+        pass
     start_scanner()
     start_auto_repair()
     url = f"http://127.0.0.1:{port}"
