@@ -72,8 +72,9 @@ def write_draft(notes_path, class_code, class_title, session_id, session_date, t
 
 def remove_from(content, session_id):
     start, end = draft_markers(session_id)
-    pattern = re.compile(r"\n*" + re.escape(start) + r".*?" + re.escape(end) + r"\n?", re.S)
-    return pattern.sub("\n", content)
+    pattern = re.compile(r"\n*" + re.escape(start) + r".*?" + re.escape(end) + r"\n*", re.S)
+    # Only the blank lines around the draft are tidied; the rest of the file is left as it is.
+    return pattern.sub(lambda m: "\n\n" if m.start() and m.end() < len(content) else "\n", content)
 
 
 def remove_draft(notes_path, session_id) -> bool:
@@ -85,7 +86,7 @@ def remove_draft(notes_path, session_id) -> bool:
         existing = path.read_text(encoding="utf-8")
         if draft_markers(session_id)[0] not in existing:
             return True
-        updated = re.sub(r"\n{3,}", "\n\n", remove_from(existing, session_id))
+        updated = remove_from(existing, session_id)
         atomic_write(path, updated, expected=existing)
         return True
     except Exception:

@@ -58,7 +58,8 @@ def _run(args):
 run = _run
 
 
-def _suspend(hibernate: bool) -> bool:
+def _suspend(hibernate: bool):
+    """True if Windows took the request; "display" if only the display-off fallback ran."""
     return _set_suspend_state(hibernate)
 
 
@@ -194,6 +195,8 @@ class LidOverride:
             if current is None:
                 self.problem = "couldn't read the lid-close setting (powercfg failed)"
                 return False
+            if leftover and current != (DO_NOTHING, DO_NOTHING):
+                leftover = None  # the user changed the setting since; theirs is the newer choice
             original = (leftover["ac"], leftover["dc"]) if leftover else current
             self.scheme, self.original = scheme, original
             if original == (DO_NOTHING, DO_NOTHING):
@@ -256,13 +259,18 @@ def settle(override, lid_closed_now: bool, closed_while_held: bool, on_battery) 
 
 def carry_out(action: int) -> str:
     """Does what closing the lid would have done. Returns what happened, in plain words."""
+    def sleep(label):
+        result = suspend(False)
+        if result == "display":
+            return "sleep refused; turned the display off, but the laptop may be still on"
+        return label if result else "sleep failed"
+
     if action == SLEEP:
-        return "sleeping" if suspend(False) else "sleep failed"
+        return sleep("sleeping")
     if action == HIBERNATE:
-        if hibernate_available():
-            if suspend(True):
-                return "hibernating"
-        return "sleeping (hibernate unavailable)" if suspend(False) else "hibernate and sleep failed"
+        if hibernate_available() and suspend(True):
+            return "hibernating"
+        return sleep("sleeping (hibernate unavailable)")
     if action == SHUT_DOWN:
         return "shutting down" if shut_down() else "shut down failed"
     return "nothing"
@@ -326,7 +334,7 @@ def _set_suspend_state(hibernate: bool) -> bool:
             return False
         # SC_MONITORPOWER, 2 = off, broadcast so the shell handles it.
         ctypes.windll.user32.PostMessageW(0xFFFF, 0x0112, 0xF170, 2)
-        return True
+        return "display"
     except Exception:
         return False
 

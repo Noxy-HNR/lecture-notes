@@ -2166,10 +2166,11 @@ def run():
     # whole save is done. Then the user's lid setting comes back and, if the lid is still
     # closed, the laptop sleeps, hibernates or shuts down the way they set it. Lessons being
     # built are separate processes with their own sleep block, so they keep going.
-    lid_events = {"closed_while_held": False}
+    lid_events = {"closed": False, "closed_while_held": False}
 
     def _lid_closed():
         held = lid_hold is not None and lid_hold.engaged
+        lid_events["closed"] = True
         lid_events["closed_while_held"] = lid_events["closed_while_held"] or held
         if stop_request.requested.is_set():
             message = ("Laptop lid closed - your notes are still saving; the laptop will follow "
@@ -2182,7 +2183,7 @@ def run():
         stop_request.handle(None, None)
 
     def _lid_opened():
-        if lid_events["closed_while_held"]:
+        if lid_events["closed"]:
             tel.add_event("info", "Laptop lid opened")
 
     lid_hold = None
@@ -2360,7 +2361,7 @@ def run():
 
             # Lid closed: the unformatted text goes into the notes now, before the slow steps
             # below, in case the laptop loses power before the formatted save finishes.
-            if lid_events["closed_while_held"] and session.has_pending():
+            if lid_events["closed"] and session.has_pending():
                 with session._lock:
                     unsaved = " ".join(seg["text"] for seg in session.pending_segments)
                 if quick_save.write_draft(notes.notes_path(cls["code"]), cls["code"], cls["title"],
@@ -2515,7 +2516,7 @@ def run():
             stop_request.close()
             if lid_action != lid_override.DO_NOTHING:
                 outcome = lid_override.carry_out(lid_action)  # last: everything is written and restored
-                if "failed" in outcome:
+                if "failed" in outcome or "still on" in outcome:
                     print(c.error(f"The lid action didn't work ({outcome}). The laptop is still on."))
 
 

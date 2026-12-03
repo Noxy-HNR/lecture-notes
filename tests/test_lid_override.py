@@ -426,3 +426,32 @@ def test_a_failed_final_save_keeps_the_draft_and_the_marker_but_still_restores(l
     assert quick_save.marker_path(wav).exists()
     assert lid_recorder.plan.lid == (1, 2)
     assert lid_recorder.events == ["allow sleep", ("suspend", True)]
+
+
+def test_lid_close_without_the_hold_still_writes_the_draft_and_never_sleeps(lid_recorder, monkeypatch):
+    lid_recorder.plan.fail_writes = True  # powercfg refused: Windows keeps the lid action
+    seen = {}
+
+    def final_save(code, title, text, date, mode=None, session_id=None, **kwargs):
+        seen["draft"] = quick_save.has_draft(lid_recorder.notes, session_id)
+        return lid_recorder.notes, "none"
+
+    monkeypatch.setattr(main.notes, "format_and_save", final_save)
+    main.run()
+    assert seen == {"draft": True}
+    assert lid_recorder.events == ["allow sleep"]  # Windows handled that lid close itself
+    assert lid_recorder.plan.lid == (1, 2)
+
+
+def test_a_refused_sleep_is_reported_as_still_on(monkeypatch):
+    monkeypatch.setattr(lid_override, "suspend", lambda hibernate: "display")
+    assert "still on" in lid_override.carry_out(lid_override.SLEEP)
+
+
+def test_a_leftover_file_does_not_override_a_setting_changed_since(plan):
+    lid_override.STATE_PATH.write_text(json.dumps({"scheme": SCHEME, "ac": 3, "dc": 3, "pid": 999999999}))
+    plan.values.update(ac=1, dc=1)  # the user picked Sleep after the crash
+    hold = lid_override.LidOverride()
+    assert hold.engage() and hold.original == (1, 1)
+    hold.restore()
+    assert plan.lid == (1, 1)
