@@ -931,6 +931,13 @@ recording, queued windows included, and `--list-sessions` shows how many were ne
 rendering on the NVIDIA GPU. Word alignment and vocabulary retry still run at the end of the
 lecture, after the last batch.
 
+**Fewer Claude launches on battery.** Whether or not batching is on, a mid-lecture save on
+battery proofreads and formats in one Claude call instead of two (`combine_proofread`). Each
+Claude CLI launch takes about 0.3-0.7 GB and a burst of CPU; a 71-minute lecture made 28 of
+them, and with batching plus this it makes about 5. Proofreading is not skipped, because the
+final save only rewrites the whole lecture when speaker separation or vocabulary corrections
+run. Saves while plugged in, and the final save, are unchanged.
+
 ## Recorder efficiency experiments
 
 Measured results, accuracy checks, and the decisions about defaults are in
