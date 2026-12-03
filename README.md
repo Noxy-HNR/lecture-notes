@@ -8,6 +8,7 @@ Schedule lecture recordings, transcribe speech with local Whisper, and turn the 
 - [Install and run the app](#one-time-setup)
 - [Recover an interrupted session](#recovering-a-crashedinterrupted-session)
 - [Improve transcription accuracy](#improving-accuracy)
+- [Save battery during long lectures](#max-power-saving-battery)
 
 ## Starting Notes from diagnostics
 
@@ -602,9 +603,16 @@ first.
 Nothing else leaves the machine, and nothing Jev sends back is stored except the probabilities.
 Code: `src/jev.py`, `src/highlights.py`.
 
-**Key.** It uses the TypeSafe key saved in the `C:\AI` dashboard's **Settings** tab
-(`C:\AI\Switchboard\.env`); `TYPESAFE_API_KEY` in the environment takes precedence. With no key,
-or with Jev turned off, nothing is sent and the pages look exactly as before.
+**Key.** Paste your TypeSafe API key into the Jev panel on the **Diagnostics** page and select
+**Save key**.
+- **Checked first.** The app sends one tiny request (a fraction of a cent). A key TypeSafe rejects
+  isn't saved. If TypeSafe can't be reached, the key is saved anyway and the page says so.
+- **Stored encrypted.** It goes into `state/jev_key.dat`, encrypted with Windows DPAPI, so only your
+  Windows account on this PC can read it. The page never shows it again; **Remove saved key** deletes it.
+- **Precedence.** `TYPESAFE_API_KEY` in the environment wins over the saved key. The old
+  `C:\AI\Switchboard\.env` is still read if it exists.
+
+With no key, or with Jev turned off, nothing is sent and the pages look exactly as before.
 
 **Cost.** About 1,600 input tokens per segment, so roughly 1 cent for a 75-minute lecture
 (TypeSafe bills input tokens, $0.042 per million).
@@ -792,6 +800,62 @@ theoretical hardening:
 - The capture thread also **auto-recovers from audio-device errors** (a
   dropout after a resume, a USB mic hiccup): it logs the error (surfaced in
   the console) and reopens the recorder instead of capture dying silently.
+
+## MAX POWER SAVING (battery)
+
+A switch at the top of the **Diagnostics** page for long lectures on battery. Code:
+`src/power_saver.py`; routes `GET /api/power-saver` (status) and `POST /api/power-saver`
+with `{"on": true}` or `{"on": false}`, from the dashboard's own page only.
+
+**Turning it on** changes these **battery-only** power-plan settings. Plugged-in values are
+never read or written.
+
+| Setting | While on |
+|---|---|
+| Screen turns off | after 1 minute |
+| Max processor state | 99% (turns CPU turbo off) |
+| Wi-Fi adapter power saving | maximum (no effect when Wi-Fi is off) |
+| USB selective suspend | on |
+
+Before anything changes, each setting's current battery value is written to
+`state/power_saver.json`. **Turning it off** writes those exact values back. Turning it on
+again while it's already on doesn't overwrite them; it only sweeps for stray processes again
+(the **End strays again** button does the same).
+
+It also **ends stray processes**:
+- Helper servers left by Claude sessions: every SolidWorks helper; Blender helpers unless
+  Blender is open; extra copies of the Windows-control and Desktop Commander helpers (one
+  copy per Claude process is kept).
+- Edge running in the background, only when no Edge window is open.
+- Idle background apps: NVIDIA App and its FrameView telemetry, Intel Graphics Command
+  Center, Windows widgets, Phone Link, Snipping Tool, Realtek Audio Control, MSI Center's
+  app and helpers, the Tailscale tray app, and Nahimic leftovers.
+
+It never ends the recorder or dashboard, Claude, the shell and other core Windows processes,
+audio, Defender, MSI Afterburner (it holds a GPU underclock) or browsers. Processes that need
+admin rights are left running and listed in the report. Ended processes are not restarted
+when the switch goes off; they come back when you open them or sign in again.
+
+The sleep timeout isn't part of the switch: the recorder already blocks sleep while it
+records (see **Sleep prevention** above), and battery sleep is set separately.
+
+**What uses the most power while recording** (measured December 1, 2026, on the MSI Vector
+16 HX, on battery):
+- The NVIDIA GPU draws about **5 W the whole time** a program holds it open: the recorder
+  while the model is loaded, or a browser rendering on it. It only powers off fully when no
+  program is using it.
+- While the GPU is held open it also adds roughly **+4-5 W for about 5 s every 11 s**, with
+  no work running on it. This comes from the NVIDIA driver, not from any one program:
+  stopping MSI, NVIDIA and Intel background services, Blender, Brave and the recorder one at
+  a time didn't change it.
+- Each 120-second transcription window costs about 3 s of GPU work (peak ~43-50 W), roughly
+  0.7 W on average. A GPU underclock saves only about 0.1-0.3 W of that and doesn't change idle.
+- With nothing set, Brave rendered on the NVIDIA GPU (`brave://gpu` listed it as GPU0
+  *ACTIVE*). Setting **Settings → System → Display → Graphics → Brave → GPU preference →
+  Power saving** and restarting Brave moved it to Intel graphics, and the NVIDIA GPU then
+  powered down fully (device state D3). Set this in the Settings page: writing the same
+  `UserGpuPreferences` registry value directly did not take effect on Windows build 26300.
+  Check with `brave://gpu`: Intel should be the GPU marked *ACTIVE*.
 
 ## Recorder efficiency experiments
 

@@ -100,6 +100,27 @@
 
   <p id="command-status" class="muted" role="status">Start Notes opens the recorder, which starts listening at once. Press Enter in its window to record the scheduled class with last time's settings.</p>
   <div class="stack">
+    <div id="ps-panel" hidden>
+      <div class="section-label">Battery</div>
+      <section class="hc-card" aria-labelledby="ps-title">
+        <div class="hc-head">
+          <div>
+            <h2 class="hc-title" id="ps-title">MAX POWER SAVING</h2>
+            <p class="hc-muted" id="ps-summary" role="status">Checking…</p>
+          </div>
+          <button class="ps-switch" id="ps-toggle" type="button" role="switch" aria-checked="false" aria-labelledby="ps-title">
+            <span class="ps-knob" aria-hidden="true"></span>
+          </button>
+        </div>
+        <ul class="ps-list" id="ps-settings"></ul>
+        <div class="hc-foot">
+          <span class="hc-muted">Only battery settings change; plugged-in settings are never touched. Turning it off puts every battery setting back the way it was.</span>
+          <button class="btn" id="ps-sweep" type="button" hidden>End strays again</button>
+        </div>
+        <div class="hc-report" id="ps-report" role="status"></div>
+      </section>
+    </div>
+
     <div>
       <div class="section-label">Session</div>
       <div class="metrics" id="session-metrics"></div>
@@ -205,6 +226,13 @@
       <div class="section-label">Jev (TypeSafe)</div>
       <p class="muted" id="jev-summary" style="margin:0 0 10px"></p>
       <button class="btn" id="jev-toggle"></button>
+      <form id="jev-key-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px" autocomplete="off">
+        <input id="jev-key" type="password" autocomplete="off" spellcheck="false" aria-label="TypeSafe API key"
+               placeholder="Paste your TypeSafe API key" style="flex:1 1 260px;min-width:0;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-inset);color:var(--text);font:inherit">
+        <button class="btn" type="submit" id="jev-key-save">Save key</button>
+        <button class="btn" type="button" id="jev-key-remove" hidden>Remove saved key</button>
+      </form>
+      <p class="muted" id="jev-key-note" role="status" style="margin:6px 0 0"></p>
     </div>
 
     <div class="two-col">
@@ -446,13 +474,16 @@ function renderJev(j) {
     : j.waiting ? ` ${j.waiting} recording${j.waiting === 1 ? '' : 's'} waiting to be read.` : '';
   const spent = j.scanned_calls ? ` ${j.scanned_calls.toLocaleString()} calls so far, about $${j.scanned_cost_usd.toFixed(2)}.` : '';
   const state = !j.status.enabled ? 'Off: nothing is sent.'
-    : j.status.key === 'missing' ? 'No key yet: add your TypeSafe key in the C:\\AI dashboard’s Settings tab.'
-    : `On, using the key from ${j.status.key}.`;
+    : j.status.key === 'missing' ? 'No key yet: paste your TypeSafe key below.'
+    : `On, using the key from ${j.status.key === 'this app' ? 'this app (saved encrypted)' : j.status.key}.`;
   document.getElementById('jev-summary').textContent =
     'Reads each finished recording’s transcript for exam hints, announcements and likely mis-hearings. ' +
     `${state}${j.status.ready ? reading + spent : ''}` +
     (j.status.ready && scan.last_error ? ` Last problem: ${scan.last_error}` : '');
   document.getElementById('jev-toggle').textContent = j.status.enabled ? 'Turn Jev off' : 'Turn Jev on';
+  document.getElementById('jev-key-remove').hidden = j.status.key !== 'this app';
+  document.getElementById('jev-key').placeholder = j.status.key === 'missing'
+    ? 'Paste your TypeSafe API key' : 'Paste a new key to replace the current one';
   document.getElementById('jev-panel').hidden = false;
 }
 async function loadJev() {
@@ -470,8 +501,79 @@ document.getElementById('jev-toggle').onclick = async e => {
   } catch (error) { document.getElementById('jev-summary').textContent = error.message; }
   finally { e.target.disabled = false; }
 };
+async function sendJevKey(payload, busyText) {
+  const note = document.getElementById('jev-key-note');
+  const buttons = [document.getElementById('jev-key-save'), document.getElementById('jev-key-remove')];
+  buttons.forEach(b => b.disabled = true);
+  note.textContent = busyText;
+  try {
+    const r = await fetch('/api/jev/key', { method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Notes-Dashboard': '1'}, body: JSON.stringify(payload) });
+    const result = await r.json();
+    if (!r.ok || !result.ok) throw new Error(result.error || 'Could not save the key.');
+    document.getElementById('jev-key').value = '';
+    note.textContent = result.note;
+    renderJev(result);
+  } catch (error) { note.textContent = error.message; }
+  finally { buttons.forEach(b => b.disabled = false); }
+}
+document.getElementById('jev-key-form').onsubmit = e => {
+  e.preventDefault();
+  const key = document.getElementById('jev-key').value.trim();
+  if (!key) { document.getElementById('jev-key-note').textContent = 'Paste the key first.'; return; }
+  sendJevKey({ key }, 'Checking the key with TypeSafe…');
+};
+document.getElementById('jev-key-remove').onclick = () => {
+  if (confirm('Remove the TypeSafe key saved in this app? Jev stops until you enter one again.'))
+    sendJevKey({ remove: true }, 'Removing…');
+};
 loadJev();
 pollWhileVisible(loadJev, 15000);
+</script>
+<script>
+// MAX POWER SAVING. Its own block, so a mistake here cannot stop the live status above.
+(() => {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  let isOn = false, busy = false;
+  function render(s) {
+    isOn = !!s.on;
+    $('ps-toggle').setAttribute('aria-checked', String(isOn));
+    $('ps-toggle').classList.toggle('on', isOn);
+    const since = s.since ? ` since ${new Date(s.since * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'})}` : '';
+    $('ps-summary').textContent = (isOn ? `On${since}. ` : 'Off. ') +
+      (s.on_battery ? 'Running on battery now.' : 'Plugged in now: the battery settings take over when you unplug.');
+    $('ps-settings').innerHTML = (s.settings || []).map(r =>
+      `<li><span class="chip ${r.applied ? 'good' : ''}">${r.battery_value === null ? 'n/a' : r.applied ? 'on' : 'off'}</span> ${esc(r.label)}</li>`).join('');
+    $('ps-sweep').hidden = !isOn;
+    const report = s.last_report || [];
+    $('ps-report').innerHTML = report.length ? '<div class="hc-muted">Last change:</div><ul class="ps-list">' +
+      report.map(line => `<li>${esc(line)}</li>`).join('') + '</ul>' : '';
+    $('ps-panel').hidden = false;
+  }
+  async function load() {
+    if (busy) return;
+    try { const r = await fetch('/api/power-saver'); if (r.ok) render(await r.json()); } catch {}
+  }
+  async function send(on, label) {
+    busy = true;
+    $('ps-toggle').disabled = $('ps-sweep').disabled = true;
+    $('ps-summary').textContent = label;
+    try {
+      const r = await fetch('/api/power-saver', { method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-Notes-Dashboard': '1'}, body: JSON.stringify({ on }) });
+      const result = await r.json();
+      if (!r.ok) throw new Error(result.error || 'Could not change power saving.');
+      render(result);
+    } catch (error) { $('ps-summary').textContent = error.message; }
+    finally { busy = false; $('ps-toggle').disabled = $('ps-sweep').disabled = false; }
+  }
+  $('ps-toggle').onclick = () => isOn ? send(false, 'Restoring your battery settings…')
+                                     : send(true, 'Turning on max power saving and ending stray processes…');
+  $('ps-sweep').onclick = () => send(true, 'Ending stray processes…');
+  load();
+  pollWhileVisible(load, 15000);
+})();
 </script>
 <script>
 // System health and Free up space. Its own block, so a mistake here cannot stop the live status

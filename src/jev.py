@@ -10,8 +10,9 @@ to TypeSafe. What it sends is exactly the state its callers build (a transcript 
 little surrounding text, a notes line, a search query) after `redact()`; nothing else from the
 machine goes with it, and neither requests nor responses are logged or stored as text.
 
-The API key is the one saved in the C:\\AI dashboard's Settings tab (Switchboard's .env), so
-there is one place to paste it; TYPESAFE_API_KEY in the environment takes precedence. Jev can
+The API key is entered on the Diagnostics page and saved encrypted for this Windows user
+(state/jev_key.dat). TYPESAFE_API_KEY in the environment takes precedence; the old
+Switchboard .env is still read if it exists. Jev can
 be switched off from the Diagnostics page (state/jev_settings.json).
 """
 import storage
@@ -28,6 +29,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = PROJECT_ROOT / "state"
 SETTINGS_PATH = STATE_DIR / "jev_settings.json"
+KEY_PATH = STATE_DIR / "jev_key.dat"   # the key entered in the app, DPAPI-encrypted for this Windows user
 SWITCHBOARD_ENV = PROJECT_ROOT.parents[1] / "Switchboard" / ".env"
 
 API_URL = "https://api.typesafe.ai/v1/systemone"
@@ -56,11 +58,42 @@ class JevError(RuntimeError):
 _KEY_LINE = re.compile(r"^\s*(?:export\s+)?TYPESAFE_API_KEY\s*=\s*(.*?)\s*$")
 
 
+def _dpapi(data: bytes, protect: bool) -> bytes:
+    """Windows DPAPI for the current user: only this Windows account on this PC can decrypt."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    buffer = ctypes.create_string_buffer(data, len(data))
+    source, result = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char))), Blob()
+    call = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    # CRYPTPROTECT_UI_FORBIDDEN: never show a prompt.
+    if not call(ctypes.byref(source), None, None, None, None, 0x1, ctypes.byref(result)):
+        raise OSError("Windows couldn't " + ("encrypt" if protect else "decrypt") + " the saved key")
+    try:
+        return ctypes.string_at(result.pbData, result.cbData)
+    finally:
+        kernel32.LocalFree(result.pbData)
+
+
+def _saved_key() -> str | None:
+    try:
+        return _dpapi(KEY_PATH.read_bytes(), protect=False).decode("utf-8") or None
+    except (OSError, ValueError):
+        return None
+
+
 def api_key() -> tuple[str | None, str]:
     """(key, where it came from). The key itself is never logged or returned by any API."""
     value = os.environ.get("TYPESAFE_API_KEY", "").strip()
     if value:
         return value, "environment"
+    value = _saved_key()
+    if value:
+        return value, "this app"
     try:
         text = SWITCHBOARD_ENV.read_text(encoding="utf-8-sig")
     except OSError:
@@ -94,6 +127,40 @@ def save_settings(enabled: bool) -> dict:
     return status()
 
 
+_KEY_SHAPE = re.compile(r"[A-Za-z0-9_\-.:+/=]{16,400}")
+_CHECK_QUESTIONS = {"check": {"type": "noul", "instructions": "Is `text` a greeting?",
+                              "criteria": {"true": "`text` greets someone.", "false": "It doesn't."}}}
+
+
+def save_key(key) -> dict:
+    """Checks the key with one tiny TypeSafe request, then saves it encrypted. A key TypeSafe
+    rejects is not saved. If TypeSafe can't be reached, the key is saved and the result says so.
+    Returns {"verified": bool, "note": str}."""
+    if not isinstance(key, str):
+        raise ValueError("Paste the key as text")
+    key = key.strip()
+    if not _KEY_SHAPE.fullmatch(key):
+        raise ValueError("That doesn't look like a TypeSafe API key (no spaces; at least 16 characters)")
+    try:
+        ask({"text": "hello"}, _CHECK_QUESTIONS, key=key)
+        verified, note = True, "TypeSafe accepted the key"
+    except JevError as error:
+        if error.kind == "auth":
+            raise ValueError("TypeSafe didn't accept this key (" + str(error) + "); it wasn't saved") from None
+        if error.kind not in ("network", "server", "overloaded", "rate"):
+            raise ValueError("The key couldn't be checked (" + str(error) + "); it wasn't saved") from None
+        verified, note = False, "Saved, but TypeSafe couldn't be reached to check it (" + str(error) + ")"
+    KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = KEY_PATH.with_suffix(".dat.tmp")
+    tmp.write_bytes(_dpapi(key.encode("utf-8"), protect=True))
+    storage.replace_with_retry(tmp, KEY_PATH)
+    return {"verified": verified, "note": note}
+
+
+def remove_key() -> None:
+    KEY_PATH.unlink(missing_ok=True)
+
+
 def status() -> dict:
     key, source = api_key()
     enabled = settings()["enabled"]
@@ -106,7 +173,7 @@ def label() -> str:
     if not s["enabled"]:
         return "turned off"
     if s["key"] == "missing":
-        return "no key (add it in the C:\\AI dashboard's Settings tab)"
+        return "no key (enter it on the Diagnostics page)"
     return f"enabled, key from {s['key']}"
 
 
@@ -156,7 +223,7 @@ def ask(state, questions: dict, key: str | None = None, timeout: float = TIMEOUT
             raise JevError("off", "Jev is turned off on the Diagnostics page")
         key = api_key()[0]
     if not key:
-        raise JevError("unconfigured", "No TypeSafe key: add it in the C:\\AI dashboard's Settings tab")
+        raise JevError("unconfigured", "No TypeSafe key: enter it on the Diagnostics page")
     body = json.dumps({"model": MODEL, "state": state, "questions": questions}).encode("utf-8")
     for attempt in range(RETRIES + 1):
         request = urllib.request.Request(API_URL, data=body, method="POST", headers={
@@ -244,7 +311,7 @@ def ask_many(jobs: list, questions: dict, usage: Usage | None = None,
         return result["answers"]
 
     if not key:
-        return [JevError("unconfigured", "No TypeSafe key: add it in the C:\\AI dashboard's Settings tab")] * len(jobs)
+        return [JevError("unconfigured", "No TypeSafe key: enter it on the Diagnostics page")] * len(jobs)
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs) or 1)),
                             thread_name_prefix="jev") as pool:
         return list(pool.map(one, jobs))

@@ -14,6 +14,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.setattr(jev, "SWITCHBOARD_ENV", tmp_path / "switchboard.env")
     monkeypatch.setattr(jev, "SETTINGS_PATH", tmp_path / "jev_settings.json")
+    monkeypatch.setattr(jev, "KEY_PATH", tmp_path / "jev_key.dat")
     monkeypatch.setattr(jev.time, "sleep", lambda s: None)
     return tmp_path
 
