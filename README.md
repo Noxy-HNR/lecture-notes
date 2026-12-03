@@ -963,6 +963,11 @@ run before the laptop hibernates (see **Lid watch** above). On 2026-12-03 the ba
 the formatting about 27 s, so expect the laptop to stay on for up to a minute or two after the lid
 closes.
 
+**Close MSI Afterburner while recording on battery.** Its hardware polling wakes the GPU on every
+poll. Measured 2026-12-03 with a 60 s poll period: the GPU left D3 every 60 s and stayed awake
+about 10 s each time (about a sixth of the time), against one ~20 s wake per 15-minute batch from
+the recorder. That costs more than an underclock saves (0.1-0.3 W, see above).
+
 **Fewer Claude launches on battery.** Whether or not batching is on, a mid-lecture save on
 battery proofreads and formats in one Claude call instead of two (`combine_proofread`). Each
 Claude CLI launch takes about 0.3-0.7 GB and a burst of CPU; a 71-minute lecture made 28 of
@@ -990,6 +995,34 @@ without changing the recorder's configuration:
 ```powershell
 .\venv\Scripts\python.exe -B tools/capture_diagnostics.py --source mic --seconds 6 --output state/efficiency_experiment/capture_new.json
 ```
+
+**Capture gaps and the GPU waking (changed 2026-12-03).** BIOL 1440 on 2026-12-03 logged 46
+capture gaps (a fraction of a second each; the recording ended within ~5 s of the wall clock).
+Most of them lined up with the NVIDIA GPU waking from D3: at each battery batch's model load,
+and every 60 s from MSI Afterburner's hardware poll (6 of 7 sampled wakes were followed by
+gaps 1-3 s later). A few lined up with hardware probes another session was running. A wake stalls the system for a moment, and the capture could only ride out
+256 ms. Four changes:
+
+- **2 s device buffer** (`audio.BUFFER_SECONDS`; it was 4096 frames = 256 ms). Windows grants
+  it for the microphone and loopback. Blocks are still read every 0.5 s.
+- **Audio priority for the capture thread.** It registers with MMCSS ("Audio", what Windows
+  uses for its own audio threads) and opts out of power throttling (EcoQoS), best effort.
+  The result is in `status.json` as `capture_priority` and as one Diagnostics event. The
+  EcoQoS opt-out's battery cost isn't measured yet (`audio.prioritize_capture_thread`).
+- **Nothing on the capture path waits on a big read.** The WAV header is flushed every
+  `WAV_FLUSH_SECONDS` (2 s) instead of every block; samples still reach the OS on every
+  write. Reading a 120 s window for a battery batch no longer holds the lock the capture
+  thread writes under.
+- **Per-lecture gap log**, `state/capture_gaps.jsonl` (format in `src/capture_gaps.py`).
+  - **Each gap:** a line with its clock time (the transcript's clock) and how far into the
+    recording it is. The Diagnostics event says the same.
+  - **When capture stops:** a summary line with the gap count and the recording's length
+    against the time it covered. It's written before the slow part of shutdown, so a stop
+    that never finishes still logs it.
+  - **Comparing lectures:** `--list-sessions` shows each lecture's gap count.
+
+Still worth doing on battery: close MSI Afterburner (see above), and don't run hardware
+probes (EC/ACPI, MSI services, GPU power checks) while a lecture is recording.
 
 Offline experiments have RAM/VRAM gates, process-tree cleanup, hard timeouts,
 and distinct output paths. Close the recorder normally before running them.

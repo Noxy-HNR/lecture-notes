@@ -77,6 +77,7 @@ class Telemetry:
             "saves_completed": 0,
             "consecutive_silent_chunks": 0,
             "capture_discontinuities": 0,
+            "capture_priority": "",
             "caption_preview": "",
             "caption_state": "off",
             "guard_skipped_silent": 0,
