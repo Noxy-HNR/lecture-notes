@@ -517,6 +517,11 @@ def get_model():
         return _model
 
 
+def loaded_model():
+    """The loaded backend, or None. Unlike get_model() this never starts a load."""
+    return _model
+
+
 def unload_model() -> None:
     """Frees the loaded model (and its VRAM) so the next call loads it fresh."""
     global _model
