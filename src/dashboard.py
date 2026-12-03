@@ -15,6 +15,9 @@ entirely on its own, and diagnostics just shows the last session's final state.
 Everything is served from this machine with no CDN or external assets, so it works with
 no internet - same constraint the rest of the app is built around.
 """
+import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # before numpy: it reserves ~30 MB per CPU thread (0.6 GB here); nothing in the app needs BLAS threads
+
 import argparse
 import html
 import json
@@ -349,6 +352,7 @@ FEATURE_GETS = {
     "/api/cleanup": ("lesson_cleanup", "scan"),     # scan() - read-only
     "/api/repair": ("repair", "overview"),          # overview(class_code) - read-only
     "/api/repair/job": ("repair", "current_job"),   # current_job()
+    "/api/power-saver": ("power_saver", "status"),  # status() - reads the battery plan values
     "/api/battery-batching": ("batching", "settings_status"),  # the saved setting
 }
 FEATURE_POSTS = {
@@ -360,6 +364,7 @@ FEATURE_POSTS = {
     "/api/repair/start": ("repair", "start_job"),                # {class_code, keys?, action?}
     "/api/repair/cancel": ("repair", "cancel_job"),              # {}
     "/api/repair/move": ("repair", "move_session"),              # {class_code, session_id, target}
+    "/api/power-saver": ("power_saver", "set_mode"),             # {on: true|false}
     "/api/battery-batching": ("batching", "set_setting"),        # {on, minutes?}
 }
 
@@ -660,6 +665,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/jev/settings":
             self._jev_settings_post()
             return
+        if parsed.path == "/api/jev/key":
+            self._jev_key_post()
+            return
         if parsed.path != "/api/command":
             self._send(b"not found", "text/plain", 404)
             return
@@ -690,6 +698,35 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": refusal}, 409)
             return
         self._json({"ok": telemetry.send_command(action)})
+
+    def _jev_key_post(self):
+        """Saves or removes the TypeSafe key entered on the Diagnostics page. Same rules as the
+        other settings: this dashboard's own page only. The key is never logged or sent back."""
+        if not self._from_this_dashboard():
+            self._json({'ok': False, 'error': 'The key can only be changed from this dashboard.'}, 403)
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._json({"ok": False, "error": "JSON request required"}, 415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 2000:
+                raise ValueError("Request is empty or too large")
+            body = json.loads(self._read_body(length))
+            if not isinstance(body, dict):
+                raise ValueError("Expected a JSON object")
+            import jev
+            if body.get("remove") is True:
+                jev.remove_key()
+                result = {"verified": False, "note": "Removed the saved key"}
+            else:
+                result = jev.save_key(body.get("key"))
+        except (ValueError, TypeError, OSError) as error:
+            self._json({"ok": False, "error": str(error)}, 400)
+            return
+        if SCANNER:
+            SCANNER.wake()
+        self._json({"ok": True, **result, **jev_overview()})
 
     def _jev_settings_post(self):
         """Turns Jev on or off. Same rules as the recorder buttons: this dashboard's own page only."""

@@ -25,6 +25,9 @@ Usage:
 Stop recording any time with Ctrl+C. Notes are saved (with a safety autosave
 every few minutes) even if you stop abruptly.
 """
+import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # before numpy: it reserves ~30 MB per CPU thread (0.6 GB here); nothing in the app needs BLAS threads
+
 import storage
 import argparse
 import json
@@ -2063,6 +2066,7 @@ def run():
         return increases
 
     _counter_increases(transcribe.loaded_model())  # this session's starting point
+    transcribe.speaking_level.reset()  # each lecture learns its own speaking level
 
     def _handle_transcription_result(chunk_audio, segments, transcribe_seconds=0.0, chunk_offset=0.0):
         session.record_segments(segments, chunk_offset)

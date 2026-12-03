@@ -40,6 +40,9 @@ def isolate_live_state_files(tmp_path_factory):
     main.STARTUP_TIMING_LOG = state / "startup_timings.jsonl"
     # The audio source and formatting remembered between launches: never the real file.
     main.LAST_CHOICES_PATH = state / "recorder_choices.json"
+    # The TypeSafe key saved on the Diagnostics page: tests must never read or overwrite it.
+    import jev
+    jev.KEY_PATH = state / "jev_key.dat"
     import batching  # battery batching is saved in the same file
     batching.CHOICES_PATH = main.LAST_CHOICES_PATH
     os.environ.pop(batching.ENV_VAR, None)  # a developer's own setting must not batch the tests

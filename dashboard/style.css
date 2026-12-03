@@ -226,6 +226,24 @@ main { padding: 26px 34px 80px; max-width: 1100px; }
 .btn.danger:hover { border-color: var(--bad); color: var(--bad); }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
 
+/* MAX POWER SAVING switch (Diagnostics) */
+.ps-switch {
+  flex: none; position: relative; width: 52px; height: 30px; padding: 0; cursor: pointer;
+  border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-inset);
+  transition: background .16s, border-color .16s;
+}
+.ps-switch .ps-knob {
+  position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%;
+  background: var(--text-dim); transition: transform .16s, background .16s;
+}
+.ps-switch.on { background: var(--good); border-color: var(--good); }
+.ps-switch.on .ps-knob { transform: translateX(22px); background: var(--accent-ink); }
+.ps-switch:focus-visible { outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
+.ps-switch:disabled { opacity: .5; cursor: wait; }
+.ps-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; font-size: 13.5px; }
+.ps-list li { display: flex; align-items: center; gap: 8px; }
+.ps-list .chip { min-width: 34px; justify-content: center; }
+
 .seg { display: inline-flex; background: var(--bg-inset); border: 1px solid var(--border); border-radius: 9px; padding: 3px; gap: 2px; }
 .seg button {
   background: transparent; border: 0; color: var(--text-dim);

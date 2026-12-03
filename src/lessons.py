@@ -21,6 +21,9 @@ instead of taking the dashboard down, and a build keeps going if the dashboard r
 The status file also carries a timeline (when each step started and finished) that the page
 turns into a checklist and a rough "time left"; a build can be cancelled from the page.
 """
+import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # before numpy: it reserves ~30 MB per CPU thread (0.6 GB here); nothing in the app needs BLAS threads
+
 import hashlib
 import html
 import io
