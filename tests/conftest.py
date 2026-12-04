@@ -73,6 +73,13 @@ def isolate_live_state_files(tmp_path_factory):
     lid_override.suspend = lambda hibernate: pytest.fail("a test tried to sleep the PC")
     lid_override.shut_down = lambda: pytest.fail("a test tried to shut down the PC")
     lid_override.hibernate_available = lambda: False
+    # Battery batching transcribes in a worker process. From a test that must never be the real
+    # one, which would load the model onto the GPU: every worker is tests/fake_transcribe_child.py,
+    # which runs the real worker loop around a fake backend. Its log stays out of state/ too.
+    import transcribe_worker
+    fake_child = Path(__file__).resolve().parent / "fake_transcribe_child.py"
+    transcribe_worker.default_command = lambda: [transcribe_worker.interpreter()[0], "-B", str(fake_child)]
+    transcribe_worker.LOG_PATH = state / "transcribe_worker.log"
     yield
 
 

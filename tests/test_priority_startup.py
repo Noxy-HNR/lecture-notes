@@ -60,6 +60,7 @@ def test_preparation_failure_or_interrupt_keeps_audio_and_closes_capture(tmp_pat
     import soundfile as sf
     actions = []
     class Preflight:
+        def __init__(self, child_transcriber=None): pass
         def prepare_source(self, source): pass
         def start_audio_check(self, source): pass
         def start_gpu_warmup(self, mode): pass
