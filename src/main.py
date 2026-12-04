@@ -55,6 +55,7 @@ import audio
 import capture as capture_module
 import capture_gaps
 import transcribe
+import transcribe_worker
 import batching
 import notes
 from storage import atomic_write
@@ -224,7 +225,8 @@ def choose_action(args) -> str:
         print("  5. Record a lecture for a class you pick (ignores the schedule)")
         print("  6. Change the audio source, note formatting or battery batching")
         print(c.dim("  (Already listening, so nothing is missed while you choose. Options 2-4 discard it.)"))
-        transcribe.start_dependency_preparation()
+        if not battery_batching_on(args):  # batching keeps torch out of this process entirely
+            transcribe.start_dependency_preparation()
         choice = input("Choose [1]: ").strip() or "1"
         if choice != "6":
             return {"2": "study_guide", "3": "flashcards", "4": "dashboard",
@@ -259,6 +261,15 @@ def ask_battery_batching(default: int = 0) -> int:
         if minutes is not None:
             return minutes
         print(c.warning(f"Enter 0 or a whole number from {batching.MIN_MINUTES} to {batching.MAX_MINUTES}."))
+
+
+def battery_batching_on(args) -> bool:
+    """Whether this launch would record with battery batching, by the same rules the recording
+    uses (--battery-batching, then the environment, then the saved setting)."""
+    try:
+        return batching.resolve_minutes(getattr(args, "battery_batching", None), LAST_CHOICES_PATH)[0] > 0
+    except ValueError:
+        return False
 
 
 def start_model_early_if_class_is_on() -> bool:
@@ -428,8 +439,12 @@ class RollingTranscriber:
     """Transcribes back-to-back windows, skipping the model on silence, and counts
     consecutive silent windows for the "check the mic" warning."""
 
-    def __init__(self):
+    def __init__(self, segments_fn=None):
         self.consecutive_silent_chunks = 0
+        # The model call: transcribe.transcribe_chunk_segments in this process, or with battery
+        # batching a transcribe_worker.ChildTranscriber's transcribe, which runs the same
+        # function in the worker process.
+        self.segments_fn = segments_fn
 
     def process(self, new_chunk: np.ndarray) -> list[dict]:
         """Returns segments (start/end/text) with timestamps relative to `new_chunk`,
@@ -443,7 +458,7 @@ class RollingTranscriber:
             self.consecutive_silent_chunks += 1
             return []
         self.consecutive_silent_chunks = 0
-        return transcribe.transcribe_chunk_segments(new_chunk)
+        return (self.segments_fn or transcribe.transcribe_chunk_segments)(new_chunk)
 
 
 class SaveWorker:
@@ -551,27 +566,36 @@ class TranscriptionWorker:
                     with stage('transcription_window'):
                         segments = self._transcriber.process(chunk_audio)
                     break
-                except Exception:
+                except Exception as error:
                     for key, value in snapshot.items():
                         setattr(self._transcriber, key, copy.deepcopy(value))
-                    if attempt:
+                    if attempt or isinstance(error, transcribe_worker.WorkerLost):
                         raise
             if self._audio_reader:
                 self._on_result(chunk_audio, segments, time.time() - started,
                                 offset / audio.SAMPLE_RATE)
             else:
                 self._on_result(chunk_audio, segments, time.time() - started)
+        except transcribe_worker.WorkerLost:
+            # Battery batching's worker process went away, not this window: the scheduler puts
+            # the window back in its queue. Neither retried nor recorded as a failure.
+            raise
         except Exception as e:
-            self.failures.append({'offset_frames': offset,
-                                  'frames': payload if self._audio_reader else len(payload),
-                                  'error': str(e)})
-            if self.failure_path:
-                try:
-                    atomic_write(self.failure_path, json.dumps(self.failures, indent=2))
-                except Exception as ledger_error:
-                    print(c.error(f'Could not write recovery ledger: {ledger_error}'))
-            print(c.error(f"Transcription failed at {offset / audio.SAMPLE_RATE:.1f}s: {e}. "
-                          "Captured audio remains available for recovery."))
+            self.record_failure(job, e)
+
+    def record_failure(self, job, error):
+        """Lists a window that could not be transcribed in the recovery ledger (.failed.json)."""
+        offset, payload = job
+        self.failures.append({'offset_frames': offset,
+                              'frames': payload if self._audio_reader else len(payload),
+                              'error': str(error)})
+        if self.failure_path:
+            try:
+                atomic_write(self.failure_path, json.dumps(self.failures, indent=2))
+            except Exception as ledger_error:
+                print(c.error(f'Could not write recovery ledger: {ledger_error}'))
+        print(c.error(f"Transcription failed at {offset / audio.SAMPLE_RATE:.1f}s: {error}. "
+                      "Captured audio remains available for recovery."))
 
     def reserve(self, chunk_audio):
         """The window's place in the recording, (offset, frames) - or (offset, audio) without
@@ -1102,6 +1126,25 @@ def _check_transcription_model() -> tuple[bool, str]:
             return True, c.error(f"  Transcription model FAILED to load: {e}")
 
 
+def _check_transcription_model_in_child(child) -> tuple[bool, str]:
+    """Battery batching's startup check: loads the model in a transcription worker process,
+    which then exits, so this process never imports torch or starts CUDA. Same guarantee as
+    _check_transcription_model: recording is blocked if the model can't load."""
+    for attempt in range(MODEL_LOAD_ATTEMPTS):
+        try:
+            child.start()
+            return False, c.success(f"  Transcription model OK ({child.backend}, {child.device_desc}; "
+                                    f"loaded in {child.load_seconds}s by a worker process, as each "
+                                    f"battery batch will be)")
+        except Exception as e:
+            if isinstance(e, MemoryError) and attempt + 1 < MODEL_LOAD_ATTEMPTS:
+                time.sleep(MODEL_LOAD_RETRY_SECONDS)
+                continue
+            return True, c.error(f"  Transcription model FAILED to load: {e}")
+        finally:
+            child.stop()
+
+
 class PreflightFailed(RuntimeError):
     pass
 
@@ -1142,7 +1185,8 @@ def _record_startup_timing(entry: dict):
     try:
         entry = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), **entry}
         try:
-            entry["runtime"] = transcribe.device_info() if entry.get("ok") else "not loaded"
+            if "runtime" not in entry:  # battery batching passes its worker's, never loading here
+                entry["runtime"] = transcribe.device_info() if entry.get("ok") else "not loaded"
         except Exception:
             pass
         try:
@@ -1176,12 +1220,17 @@ class PreflightRunner:
     startup cleanup preserves the captured WAV for recovery.
     """
 
-    def __init__(self):
+    def __init__(self, child_transcriber=None):
         self._executor = ThreadPoolExecutor(max_workers=4)
         self._timings = {}
         self._created = time.monotonic()
+        self._child = child_transcriber  # battery batching: the model check runs in a worker process
         self._disk_future = self._executor.submit(_check_disk_space)
-        self._model_future = self._executor.submit(self._timed, "model", _check_transcription_model)
+        if child_transcriber is None:
+            self._model_future = self._executor.submit(self._timed, "model", _check_transcription_model)
+        else:
+            self._model_future = self._executor.submit(self._timed, "model", _check_transcription_model_in_child,
+                                                       child_transcriber)
         self._audio_future = None
         self._gpu_future = None
 
@@ -1273,6 +1322,9 @@ class PreflightRunner:
                  "since_record_chosen": round(time.monotonic() - self._created, 2), **self._timings}
         if early is not None:
             entry["model_load_at_menu"] = early
+        if self._child is not None:
+            entry["runtime"] = (f"{self._child.device_desc} (worker process)"
+                                if ok and self._child.device_desc else "not loaded")
         _record_startup_timing(entry)
         print()
         self._executor.shutdown(wait=False)
@@ -1912,12 +1964,19 @@ def run():
     # Listening starts before the first question is asked, so a lecture that is already under
     # way isn't lost while the menu is on screen. Choosing anything but Record drops it.
     preroll = start_preroll(args)
-    start_model_early_if_class_is_on()
+    # With battery batching on, the model only ever loads in a transcription worker process,
+    # so nothing here may load it (or import torch) in this one.
+    if not battery_batching_on(args):
+        start_model_early_if_class_is_on()
     action = choose_action(args)
     if action != "record" and action != "record_pick":
         if preroll is not None:
             preroll.discard(everything=True)
         transcribe.cancel_model_preload()  # nothing to cancel unless a class was on
+    elif battery_batching_on(args):
+        # Menu option 6 turned batching on after the menu had started loading the model. It is
+        # freed again, but this process keeps its CUDA context until the recorder exits.
+        transcribe.cancel_model_preload()
     if action == "study_guide":
         run_study_guide(choose_notes_class(args))
         return
@@ -1937,7 +1996,12 @@ def run():
     # load - the slowest of the four) right now, so they run during the wall-clock time
     # spent waiting on the user to answer the prompts below instead of only starting
     # once every prompt is already answered.
-    preflight = PreflightRunner()
+    # Battery batching is read once, here: the startup model check and the recording use the
+    # same answer (menu option 6 above may have changed it; the command line and env still win).
+    batch_minutes, batch_source = batching.resolve_minutes(args.battery_batching, LAST_CHOICES_PATH)
+    child_transcriber = (transcribe_worker.ChildTranscriber(log_path=transcribe_worker.LOG_PATH)
+                         if batch_minutes else None)
+    preflight = PreflightRunner(child_transcriber)
 
     session = watchdog = None
     caption_holder = {'worker': None, 'token': None}
@@ -2030,7 +2094,8 @@ def run():
 
     last_autosave = time.time()
     class_warned = False  # check_class has warned that this sounds like another class
-    transcriber = RollingTranscriber()
+    # With battery batching on, every model call goes to the transcription worker process.
+    transcriber = RollingTranscriber(child_transcriber.transcribe if child_transcriber else None)
     silence_warned = False
     SILENCE_WARNING_SECONDS = 45
 
@@ -2038,11 +2103,16 @@ def run():
     save_listener.start()
     save_worker = SaveWorker()
 
+    if child_transcriber is not None:
+        model_device = ((child_transcriber.device_desc or "not checked")
+                        + " (separate worker process per batch)")
+    else:
+        model_device = transcribe.device_info()
     # Everything the diagnostics dashboard shows comes from here. Best-effort throughout:
     # a telemetry failure must never affect the recording itself (see telemetry.py).
     tel = telemetry_module.Telemetry()
     tel.start_session(class_code=cls["code"], class_title=cls["title"], source=source,
-                       formatting_mode=formatting_mode, model_device=transcribe.device_info(),
+                       formatting_mode=formatting_mode, model_device=model_device,
                        notes_path=str(notes.notes_path(cls["code"])), wav_path=str(wav_path))
     tel.add_event("info", f"Recording started: {cls['code']} ({source})")
     import streaming
@@ -2120,9 +2190,12 @@ def run():
     collect_seconds = min(5.0, args.chunk)
     window_parts = []
     # Failure-guard and token counters live on the loaded backend; report this session's share.
-    # Battery batching loads a fresh backend for every batch (its counters start at zero), so
-    # the session totals are kept as sums of per-window increases.
+    # With battery batching they live on the ChildTranscriber instead: each worker process
+    # reports its windows' increases and the ChildTranscriber adds them up for the lecture.
     counters = {"model": None, "seen": {}, "total": dict.fromkeys(MODEL_COUNTERS, 0)}
+
+    def _counter_source():
+        return child_transcriber if child_transcriber is not None else transcribe.loaded_model()
 
     def _counter_increases(model) -> dict:
         if model is None:
@@ -2140,8 +2213,10 @@ def run():
             counters["total"][name] += increases[name]
         return increases
 
-    _counter_increases(transcribe.loaded_model())  # this session's starting point
-    transcribe.speaking_level.reset()  # each lecture learns its own speaking level
+    _counter_increases(_counter_source())  # this session's starting point
+    # Each lecture learns its own speaking level. With battery batching this copy is the one
+    # that counts: it goes to the worker with every window and comes back updated.
+    transcribe.speaking_level.reset()
 
     def _handle_transcription_result(chunk_audio, segments, transcribe_seconds=0.0, chunk_offset=0.0):
         session.record_segments(segments, chunk_offset)
@@ -2152,7 +2227,7 @@ def run():
             with open(raw_log_path, "a", encoding="utf-8") as f:
                 f.write(f"[{stamp}] {seg['text']}\n")
 
-        increases = _counter_increases(transcribe.loaded_model())
+        increases = _counter_increases(_counter_source())
         tel.record_chunk(len(chunk_audio) / audio.SAMPLE_RATE, transcribe_seconds,
                          len(segments), generated_tokens=increases["generated_tokens"])
         window_start = time.strftime("%H:%M", time.localtime(session.session_start + chunk_offset))
@@ -2173,11 +2248,10 @@ def run():
 
     transcription_worker = TranscriptionWorker(transcriber, _handle_transcription_result, session.read_audio,
                                               wav_path.with_suffix('.failed.json'))
-    # Battery batching (off by default): windows queue up and are transcribed every few minutes,
-    # with the model unloaded in between so the NVIDIA GPU can power down. See batching.py.
+    # Battery batching (off by default): windows queue up and are transcribed every few minutes
+    # by a worker process that exits after each batch, so the NVIDIA GPU can power down and
+    # this process never holds torch or a CUDA context. See batching.py and transcribe_worker.py.
     batcher = None
-    # Read now, not at launch: menu option 6 may have changed it since (CLI and env still win).
-    batch_minutes, batch_source = batching.resolve_minutes(args.battery_batching, LAST_CHOICES_PATH)
     if batch_minutes:
         def batch_notice(level, message):
             print({"error": c.error, "warning": c.warning}.get(level, c.dim)(message))
@@ -2185,11 +2259,12 @@ def run():
 
         batcher = batching.BatchScheduler(
             transcription_worker, batch_minutes, ledger_path=wav_path.with_suffix('.queued.json'),
-            telemetry=tel, notify=batch_notice)
+            telemetry=tel, notify=batch_notice, load=child_transcriber.start, unload=child_transcriber.stop)
         batcher.start()
-        message = (f"Battery batching on ({batch_source}): transcribing every {batch_minutes} min, with the "
-                   f"model unloaded in between so the GPU can power down. The live transcript lags by "
-                   f"up to {batch_minutes} min; Save and Stop transcribe everything queued first.")
+        message = (f"Battery batching on ({batch_source}): transcribing every {batch_minutes} min in a "
+                   f"worker process that exits after each batch, so the GPU can power down. The live "
+                   f"transcript lags by up to {batch_minutes} min; Save and Stop transcribe everything "
+                   f"queued first.")
         print(c.info(message))
         tel.add_event("info", message)
     window_target = batcher or transcription_worker  # where finished windows and save snapshots go

@@ -5,19 +5,28 @@ transcribes each 120 s window as soon as it is captured. While the model is resi
 never powers down, which costs about 5 W on battery plus driver bursts (measured
 2026-12-01 on the MSI Vector 16 HX, see README "MAX POWER SAVING (battery)").
 
-With batching on, finished windows are queued instead. Every N minutes (default 10) the model
-loads, every queued window is transcribed in order through exactly the same code path as
-before, and the model is unloaded again. Measured on battery: about 10-15 s after
-transcribe.unload_model() the GPU reaches device state D3, even though the process keeps
-its (now empty) CUDA context. Window boundaries, decoding settings and output are unchanged;
-only the timing moves, so the live transcript can lag by up to one interval.
+With batching on, finished windows are queued instead. Every N minutes (default 10) a batch
+starts a transcription worker process (transcribe_worker.py), which loads the model;
+every queued window is transcribed in order through exactly the same code path as before, and
+the worker exits. The recorder process itself never imports torch or touches CUDA while
+batching is on. Unloading the model inside the recorder (as this did until 2026-12-03) let
+the GPU reach device state D3, but the process kept an empty CUDA context, which kept the
+dGPU indicator light on all lecture and held about 1.46 GB of RAM between batches. Window
+boundaries, decoding settings and output are unchanged; only the timing moves, so the live
+transcript can lag by up to one interval.
 
-RAM safety (C:\\AI\\AGENTS.md): before each load, available physical RAM must cover the
-load plus a 1 GiB margin. If it doesn't, nothing loads: windows stay queued and the next
-interval tries again. After MAX_DEFERRALS failed attempts in a row the recorder gives up on
-batching for the rest of the lecture and keeps the model loaded, as it does without batching,
-and says so on the Diagnostics page. Loads and unloads all run on the one transcription
-worker thread, so a new load can never start while an unload is still going.
+RAM safety (C:\\AI\\AGENTS.md): before each worker starts, available physical RAM must cover
+a whole worker (LOAD_RAM_BYTES) plus a 1 GiB margin. If it doesn't, nothing starts: windows
+stay queued and the next interval tries again. After MAX_DEFERRALS failed attempts in a row
+the recorder gives up on batching for the rest of the lecture and keeps one worker running,
+with the model loaded, as it does without batching, and says so on the Diagnostics page.
+Workers start and stop on the one transcription thread, and a new one never starts while an
+earlier one is still exiting.
+
+A worker that crashes, hangs past its hard timeout or is stopped by its RAM watchdog loses
+nothing: the window it was on and every window after it go back in the queue for the next
+batch. A window that loses the worker twice in a row goes to <recording>.failed.json instead,
+like a window whose transcription raised, so one bad window can't hold up the rest.
 
 The WAV on disk is always the source of truth. Queued windows are only (offset, length)
 pairs into it, also written to <recording>.queued.json, so a crash loses nothing: --resume
@@ -36,13 +45,15 @@ CHOICE_KEY = "battery_batch_minutes"
 DEFAULT_MINUTES = 10
 MIN_MINUTES, MAX_MINUTES = 1, 60
 
-# Host RAM a batch load takes once the recorder has already loaded the model at startup
-# (torch imported, CUDA initialised): measured 0.5-0.6 GiB on 2026-12-01 (pinned 128 MiB
-# staging buffers, tokenizer, graph capture). Rounded up, plus the 1 GiB margin AGENTS.md asks for.
-LOAD_RAM_BYTES = 768 * 2**20
+# Host RAM a whole transcription worker takes at its peak: a fresh process importing torch,
+# starting CUDA and loading the model. Measured 2026-12-04 on two batches of real lecture
+# audio: peak working set 1.78 GB (the in-process path kept 1.68 GB resident between batches).
+# Rounded up; the 1 GiB margin AGENTS.md asks for comes on top.
+LOAD_RAM_BYTES = 2 * 2**30
 RAM_MARGIN_BYTES = 2**30
 MAX_DEFERRALS = 3                 # failed attempts in a row before keeping the model loaded
 KEPT_LOADED_RETRY_SECONDS = 60.0  # a load that failed after falling back retries this often
+MAX_WINDOW_LOSSES = 2             # a window the worker is lost on this often goes to .failed.json
 FINAL_RAM_WAIT_SECONDS = 120.0    # at Stop, how long to wait for RAM before leaving it to --resume
 FINAL_RAM_POLL_SECONDS = 5.0
 
@@ -143,9 +154,12 @@ def available_ram() -> int:
     return _read_memory()[0]
 
 
-def _default_load():
+def _default_load() -> bool:
+    """In-process model (tests and tools; the recorder passes a ChildTranscriber's start)."""
     import transcribe
+    loading = transcribe.loaded_model() is None
     transcribe.get_model()
+    return loading
 
 
 def _default_unload():
@@ -158,10 +172,15 @@ class BatchScheduler:
 
     submit() and after_pending() mirror the worker's own methods. tick() runs on the main loop
     every few seconds and starts a batch when one is due; the batch itself runs on the
-    worker thread, in order with everything else the worker does."""
+    worker thread, in order with everything else the worker does.
+
+    `load` and `unload` start and stop whatever transcribes: the recorder passes a
+    transcribe_worker.ChildTranscriber's start and stop (and routes its transcriber's model
+    call to that child); the defaults load the model in this process, for tests and tools.
+    `load` returns whether it started anything (False: already running)."""
 
     def __init__(self, worker, interval_minutes, *, ledger_path=None, telemetry=None, notify=None,
-                 load=None, unload=None, available_ram=available_ram, clock=time.monotonic,
+                 load=None, unload=None, available_ram=None, clock=time.monotonic,
                  wall=time.time, ram_needed=LOAD_RAM_BYTES + RAM_MARGIN_BYTES,
                  max_deferrals=MAX_DEFERRALS):
         self.worker = worker
@@ -187,22 +206,24 @@ class BatchScheduler:
         self.last = {}
         self.next_due = clock() + self.interval
         self._now_requested = False  # a manual save asked for a batch before it was due
+        self._lost_offset, self._losses = None, 0  # the window the worker was last lost on
 
     # -- recorder side ----------------------------------------------------------------
 
     def start(self):
-        """Frees the model the startup check loaded, so the GPU can power down straight away."""
+        """Frees anything the startup check left loaded, so the GPU can power down straight away."""
         self.worker.after_pending(self._unload_safely)
         self._publish(flush=True)
 
     def submit(self, chunk_audio):
         item = self.worker.reserve(chunk_audio)
         with self._lock:
-            if self.mode == "kept_loaded" and not self._held and not self.in_flight:
-                self.worker.enqueue(item)
-            else:
-                self._held.append(("window", item))
-                self._write_ledger()
+            self._held.append(("window", item))
+            self._write_ledger()
+        if self.mode == "kept_loaded":
+            # Each window goes to the running worker straight away, as a batch of one, so a
+            # worker lost on it puts it back in the queue like any other batch.
+            self.tick()
         self._publish()
 
     def after_pending(self, callback):
@@ -278,8 +299,7 @@ class BatchScheduler:
             remaining = sum(1 for kind, _ in self._held if kind == "window")
             self._held = [item for item in self._held if item[0] == "window"]  # saves: the final save covers them
             self._write_ledger()
-        if self.mode == "kept_loaded":
-            self._unload_safely()
+        self._unload_safely()  # the kept-loaded worker, or one a failed final batch left
         self._publish(flush=True)
         return remaining
 
@@ -292,7 +312,7 @@ class BatchScheduler:
 
     def _safe_available(self):
         try:
-            return self._available_ram()
+            return (self._available_ram or available_ram)()
         except Exception:
             return None  # can't read it (not Windows): the loader's own RAM guard still applies
 
@@ -324,6 +344,7 @@ class BatchScheduler:
 
     def _fall_back(self, reason):
         self.mode = "kept_loaded"
+        self.next_due = self._clock()  # from now on windows go to the worker as they come
         self.note = (f"kept the model loaded for the rest of the lecture after {self.deferrals} "
                      f"postponed batches ({reason}); the GPU stays on")
         self._say("warning", f"Battery batching: {self.note}.")
@@ -340,9 +361,10 @@ class BatchScheduler:
 
     def _run_batch(self, items, unload, final):
         """On the worker thread: load, transcribe every window in order, unload."""
+        from transcribe_worker import WorkerLost
         started = self._clock()
         try:
-            self._load()
+            loaded = self._load()
         except Exception as error:
             reason = f"the model could not load ({type(error).__name__}: {error})"
             with self._lock:
@@ -360,15 +382,22 @@ class BatchScheduler:
                 self._write_ledger()
             self._publish(flush=True)
             return
+        loaded = True if loaded is None else bool(loaded)
         load_seconds = self._clock() - started
         windows = 0
+        lost = None
         try:
-            for kind, payload in items:
+            for index, (kind, payload) in enumerate(items):
                 if kind == "window":
-                    self.worker.process(payload)
+                    try:
+                        self.worker.process(payload)
+                    except WorkerLost as error:
+                        lost = (index, error)
+                        break
                     windows += 1
                     with self._lock:
                         self._running = max(0, self._running - 1)
+                        self._lost_offset, self._losses = None, 0
                 else:
                     try:
                         payload()
@@ -376,23 +405,76 @@ class BatchScheduler:
                         self._say("error", f"Save after a batch failed: {error}")
                 self._publish()
         finally:
-            if unload and self.mode == "batching":
-                self._unload_safely()
-            with self._lock:
-                self._running = 0
-                self.in_flight = False
-                self.deferrals = 0
+            if lost is not None:
+                self._unload_safely()  # it has gone already; this only forgets it
+                with self._lock:
+                    self._handle_lost(items, *lost, final=final)
+                    self._write_ledger()
+                self._publish(flush=True)
+            else:
+                self._finish_batch(unload, loaded, started, load_seconds, windows)
+
+    def _finish_batch(self, unload, loaded, started, load_seconds, windows):
+        if unload and self.mode == "batching":
+            self._unload_safely()
+        # In kept-loaded mode most "batches" are one more window for the running worker.
+        counts = self.mode == "batching" or loaded
+        with self._lock:
+            self._running = 0
+            self.in_flight = False
+            self.deferrals = 0
+            if counts:
                 self.batches += 1
                 self.last = {"load_seconds": round(load_seconds, 1), "windows": windows,
                              "seconds": round(self._clock() - started, 1), "at": self._wall()}
-                if self.mode == "batching":
-                    self.note = ""
+            if self.mode == "batching":
+                self.note = ""
                 self.next_due = self._clock() + self.interval
-                self._write_ledger()
+            else:
+                self.next_due = self._clock()  # the next window goes to the worker at once
+            self._write_ledger()
+        if counts:
             self._say("info", f"Battery batch {self.batches}: model loaded in {load_seconds:.1f}s, "
                               f"{windows} window(s) transcribed in {self.last['seconds']:.1f}s total"
                               + ("; model unloaded" if unload and self.mode == "batching" else ""))
-            self._publish(flush=True)
+        self._publish(flush=True)
+
+    def _handle_lost(self, items, index, error, final):
+        """Called with the lock held, after the worker was lost on items[index] (a window).
+        That window and everything after it go back to the front of the queue, in order,
+        unless the worker has now been lost on that same window MAX_WINDOW_LOSSES times in a
+        row: then it goes to the failure ledger (--resume recovers it) and the rest carry on."""
+        rest = list(items[index:])
+        offset = rest[0][1][0]
+        memory = getattr(error, "memory", False)  # the RAM watchdog: not the window's fault
+        self._running = 0
+        self.in_flight = False
+        if not memory:
+            self._losses = self._losses + 1 if self._lost_offset == offset else 1
+            self._lost_offset = offset
+        if not memory and self._losses >= MAX_WINDOW_LOSSES:
+            _, payload = rest.pop(0)
+            record = getattr(self.worker, "record_failure", None)
+            if record is not None:
+                record(payload, f"the transcription worker was lost on this window "
+                                f"{self._losses} times ({error})")
+            self._lost_offset, self._losses = None, 0
+            self._held[0:0] = rest
+            self._now_requested = any(kind == "window" for kind, _ in self._held)
+            self.note = (f"one window stopped the transcription worker {MAX_WINDOW_LOSSES} times "
+                         f"({error}); it is listed for --resume and the rest carry on")
+            self._say("error", f"Battery batching: {self.note}.")
+            return
+        self._held[0:0] = rest
+        reason = f"the transcription worker was lost ({error})"
+        if final:
+            self.note = reason
+        elif self.mode == "batching":
+            self._defer(reason)
+        else:
+            self.next_due = self._clock() + KEPT_LOADED_RETRY_SECONDS
+            self.note = f"{reason}; retrying in {KEPT_LOADED_RETRY_SECONDS:.0f}s"
+            self._say("error", f"Battery batching: {self.note}. The audio is safe on disk.")
 
     def _unload_safely(self):
         try:
