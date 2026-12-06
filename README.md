@@ -907,20 +907,50 @@ records (see **Sleep prevention** above), and battery sleep is set separately.
 ## Battery batching (MAX POWER SAVING)
 
 Part of **MAX POWER SAVING (battery)**; this section belongs under it. Off by default. Code:
-`src/batching.py`.
+`src/batching.py` and `src/transcribe_worker.py`.
 
 Normally the recorder keeps the transcription model loaded on the NVIDIA GPU for the whole
 lecture and transcribes each 2-minute window as soon as it ends. While the model is loaded the
 GPU never powers down. With battery batching on, finished windows wait on disk instead. Every N
 minutes (default 10) the recorder:
 
-1. loads the model,
-2. transcribes all queued windows in order,
-3. unloads the model.
+1. starts a transcription worker process, which loads the model,
+2. sends it all queued windows in order and writes each result as it comes back,
+3. lets the worker exit.
 
-About 10-15 s after the unload the GPU drops to its off state (D3) and stays there until the
+With batching on, the recorder process itself never imports torch or touches CUDA: the
+startup check loads the model in a worker too, and the menu no longer preloads it. Within
+seconds of a worker exiting the GPU drops to its off state (D3) and stays there until the
 next batch. Window boundaries, decoding settings and the transcript are exactly the same as
-without batching. Only the timing changes, so the live transcript lags by up to N minutes.
+without batching: the worker runs the same transcription code, and the stock-phrase guard's
+record of how loud the lecturer is goes to each worker and comes back. Only the timing
+changes, so the live transcript lags by up to N minutes.
+
+**Why a separate process** (measured 2026-12-03/04 on the MSI Vector 16 HX):
+- Until December 4 the recorder loaded and unloaded the model in its own process. The GPU
+  still reached D3, but the process kept an empty CUDA context, and that alone kept the
+  **dGPU indicator light on for the whole lecture**. The light goes off within seconds of the
+  last process holding a CUDA context exiting.
+- **RAM between batches.** The same 4 windows of a real lecture, in 2 batches, with the
+  recorder process sampled 40 s after each batch:
+
+  | Recorder process between batches | Model unloaded in-process (before) | Worker process (now) |
+  |---|---|---|
+  | Private memory | 2.33-2.38 GB | 59-60 MB |
+  | Working set (physical RAM) | 1.68 GB | 72 MB |
+  | torch imported / CUDA driver loaded | yes / yes | no / no |
+
+  The transcript and the learned speaking level were identical both ways.
+- **Battery draw: no measurable difference.** An A/B on battery (2026-12-04, three 3-minute
+  phases with no CUDA process alternating with three holding an empty CUDA context, as the old
+  recorder did between batches) gave median discharge of 15.4 / 16.6 / 21.9 W without the
+  context and 30.2 / 21.1 / 17.2 W with it. That spread is noise, not a trend. After the first
+  pair the GPU was in D3 for every sample either way, so an idle context does not keep the GPU
+  powered. The gain is the RAM above and the indicator light, not watts.
+- **The cost:** every batch now starts cold. A batch of two windows took 12.6-13.2 s (load
+  7.6-7.8 s), against 13.4 s for the first in-process batch and 5.6 s for later ones (load
+  3.8 s, with torch already imported). With 10-15 minute batches, that is a few extra seconds
+  of work per batch, not a GPU held open all lecture.
 
 **Turning it on.** Any of these work, and each applies to the next recording:
 - **Diagnostics page:** the **Battery batching** panel, with the interval (2, 5, 10, 15, 20 or 30
@@ -939,14 +969,25 @@ minutes isn't mistaken for a stall. **Save** and **Stop** transcribe everything 
 they save.
 
 **Memory safety** (see `C:\AI\AGENTS.md`):
-- **Checked before every load.** Available physical RAM must cover the load (0.75 GB) plus a
-  1 GB margin. If it doesn't, nothing loads: the windows stay queued and the next interval
-  tries again.
-- **After 3 postponed batches in a row,** the recorder keeps the model loaded for the rest of
-  the lecture, as it does without batching. The card says so.
-- **Loads and unloads run one at a time** on the same thread, so a new load never starts while
-  an unload is still going.
-- **A failed load loses nothing.** The windows stay queued.
+- **Checked before every worker starts.** Available physical RAM must cover a whole worker
+  (2 GB; a worker peaked at 1.78 GB in the measurement above) plus a 1 GB margin. If it doesn't,
+  nothing starts: the windows stay queued and the next interval tries again.
+- **After 3 postponed batches in a row,** the recorder keeps one worker running, with the model
+  loaded, for the rest of the lecture, as it does without batching. The card says so.
+- **One worker at a time.** Workers start and stop on the same thread, and a new one never
+  starts while an earlier one is still exiting.
+- **A RAM watchdog** stops a worker if available RAM stays under 0.8 GB for 5 seconds.
+- **Hard timeouts.** A worker that hasn't loaded the model within 5 minutes, or hasn't finished
+  a window within 2 minutes plus 3x the window's length (8 minutes for a 2-minute window), is
+  stopped.
+- **Closing the recorder ends its worker too** (a kill-on-close job object).
+
+**A failed or stopped worker loses nothing.** If the model can't load, the windows stay queued.
+If a worker crashes, times out or is stopped by the watchdog, the window it was on and every
+window after it go back in the queue, in order, for the next batch. A window that stops the
+worker twice in a row is listed in `state/<recording>.failed.json` instead, like a window whose
+transcription failed, so one bad window can't hold up the rest; `--resume` recovers it. A worker's
+own errors go to `state/transcribe_worker.log`.
 
 **Nothing is lost.** The WAV is always the record. Queued windows are listed in
 `state/<recording>.queued.json` while they wait. Suppose the recorder crashes, or there still
@@ -955,8 +996,12 @@ recording, queued windows included, and `--list-sessions` shows how many were ne
 
 **What still keeps the GPU on.** Local note formatting (the llama-server formatter used with
 `--formatting local`), live preview captions (off on battery by default), and any browser or app
-rendering on the NVIDIA GPU. Word alignment and vocabulary retry still run at the end of the
-lecture, after the last batch.
+rendering on the NVIDIA GPU. Word alignment, vocabulary retry and speaker separation still run
+in the recorder process itself at the end of the lecture, after the last batch, so from then on
+the recorder holds torch and a CUDA context (about 1.7 GB) until it closes. One more case: if the
+schedule says a class is on and batching was off when the menu appeared, the menu starts loading
+the model; turning batching on with option 6 frees the model again, but that recorder keeps its
+CUDA context. Start the recorder again, or turn batching on before launching, to avoid it.
 
 **Closing the lid on battery.** The queued batch, the final save and Claude's formatting all
 run before the laptop hibernates (see **Lid watch** above). On 2026-12-03 the batch took 10 s and

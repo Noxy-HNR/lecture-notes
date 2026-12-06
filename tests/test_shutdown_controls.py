@@ -46,6 +46,9 @@ class FakeModel:
 
 
 class FakePreflight:
+    def __init__(self, child_transcriber=None):
+        self.child_transcriber = child_transcriber
+
     def prepare_source(self, source):
         pass
 

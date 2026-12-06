@@ -1,6 +1,7 @@
 """Battery batching (src/batching.py): windows queue up, a batch loads the model, transcribes
 them in order and unloads it again. Every model here is a fake (see conftest.py); nothing
-touches CUDA. The clock and the RAM reading are injected, so no test waits for real minutes."""
+touches CUDA. The scheduler tests below load the fake in-process; the recorder tests run it in
+fake worker processes, as the recorder does (see test_transcribe_worker.py for the worker itself). The clock and the RAM reading are injected, so no test waits for real minutes."""
 import json
 import signal
 import sys
@@ -17,6 +18,7 @@ import batching
 import main
 import telemetry
 import transcribe
+import transcribe_worker
 
 from test_shutdown_controls import FakeModel, recorder  # noqa: F401 - recorder is a fixture
 
@@ -177,6 +179,8 @@ def test_too_little_ram_postpones_the_load_and_keeps_the_windows(tmp_path, loads
 
 def test_the_ram_check_needs_the_load_plus_a_1_gib_margin():
     assert batching.BatchScheduler(SimpleNamespace(), 10).ram_needed == batching.LOAD_RAM_BYTES + GIB
+    # the same amount guards every worker process the recorder starts
+    assert transcribe_worker.ChildTranscriber().ram_needed == batching.LOAD_RAM_BYTES + GIB
 
 
 def test_after_three_postponed_batches_the_model_stays_loaded(tmp_path, loads):
@@ -303,6 +307,25 @@ def test_stop_picks_up_ram_that_frees_while_it_waits(tmp_path, loads):
 
 # --- the recorder end to end ------------------------------------------------------------------
 
+@pytest.fixture
+def in_child(recorder, monkeypatch, tmp_path):
+    """Battery batching in the recorder: windows go to (fake) worker processes, which log the
+    windows they transcribe. Anything that would load the model or import torch in the
+    recorder process itself is recorded instead, and must not happen."""
+    calls = tmp_path / "worker_calls.txt"
+    monkeypatch.setenv("FAKE_CHILD_CALLS", str(calls))
+    in_process = []
+    monkeypatch.setattr(transcribe, "get_model", lambda: in_process.append("get_model"))
+    monkeypatch.setattr(transcribe, "start_dependency_preparation", lambda: in_process.append("torch import"))
+    monkeypatch.setattr(transcribe, "start_model_preload", lambda: in_process.append("preload"))
+    monkeypatch.setattr(main, "start_model_early_if_class_is_on", lambda: in_process.append("preload at menu"))
+    monkeypatch.setattr(transcribe_worker, "available_ram", lambda: 8 * GIB)
+    monkeypatch.setattr(batching, "available_ram", lambda: 8 * GIB)
+    return SimpleNamespace(
+        in_process=in_process,
+        calls=lambda: [float(x) for x in calls.read_text(encoding="utf-8").split()] if calls.exists() else [])
+
+
 def _run_recorder(recorder, monkeypatch, *extra):
     saves = []
     monkeypatch.setattr(main.notes, "format_and_save",
@@ -315,12 +338,14 @@ def _run_recorder(recorder, monkeypatch, *extra):
     return saves, wav, segments
 
 
-def test_stop_in_a_batching_recording_gives_the_same_transcript(recorder, monkeypatch):
+def test_stop_in_a_batching_recording_gives_the_same_transcript(recorder, monkeypatch, in_child):
     saves, wav, segments = _run_recorder(recorder, monkeypatch, "--battery-batching", "10")
 
     # Same windows, same order, same text and timings as the unbatched run in
     # test_shutdown_controls: nothing dropped or transcribed twice; only the timing moved.
-    assert recorder.model.calls == [1.0, 0.5]
+    assert in_child.calls() == [1.0, 0.5]          # transcribed by a worker process
+    assert recorder.model.calls == []              # never by a model in the recorder
+    assert in_child.in_process == []               # which never loaded one or imported torch
     assert saves == ["window 1 window 2"]
     assert [(s["text"], s["start"], s["end"]) for s in segments] == [("window 1", 0.0, 1.0),
                                                                     ("window 2", 1.0, 1.5)]
@@ -331,15 +356,18 @@ def test_stop_in_a_batching_recording_gives_the_same_transcript(recorder, monkey
     assert status["battery_batching"]["mode"] == "batching"
     assert status["battery_batching"]["interval_minutes"] == 10
     assert status["battery_batching"]["queued_windows"] == 0
-    assert status["transcription_tokens_generated"] == 20
+    assert status["transcription_tokens_generated"] == 20  # the first window's tokens count too
+    assert status["model_device"] == "not checked (separate worker process per batch)"
     assert any("Battery batching on (command line)" in e["message"] for e in status["events"])
+    assert not any(p.poll() is None for p in transcribe_worker._children)  # no worker left running
 
 
-def test_the_saved_setting_turns_batching_on(recorder, monkeypatch):
+def test_the_saved_setting_turns_batching_on(recorder, monkeypatch, in_child):
     batching.save_minutes(5, main.LAST_CHOICES_PATH)
     saves, wav, segments = _run_recorder(recorder, monkeypatch)
     assert telemetry.read_status()["battery_batching"]["interval_minutes"] == 5
     assert saves == ["window 1 window 2"]
+    assert in_child.calls() == [1.0, 0.5] and in_child.in_process == []
 
 
 def test_batching_is_off_by_default(recorder, monkeypatch):
@@ -440,13 +468,19 @@ def test_diagnostics_page_shows_queue_and_next_batch():
     assert "next batch" in page and "model kept loaded" in page and "/api/battery-batching" in page
 
 
-def test_a_setting_changed_at_the_menu_applies_to_this_recording(recorder, monkeypatch):
+def test_a_setting_changed_at_the_menu_applies_to_this_recording(recorder, monkeypatch, in_child):
     """Menu option 6 runs after launch; the recording that follows uses what it saved."""
     def change_then_record(args):
         batching.save_minutes(5, main.LAST_CHOICES_PATH)
         return "record"
 
     monkeypatch.setattr(main, "choose_action", change_then_record)
+    cancels = []
+    monkeypatch.setattr(transcribe, "cancel_model_preload", lambda: cancels.append(1))
     saves, wav, segments = _run_recorder(recorder, monkeypatch)
     assert telemetry.read_status()["battery_batching"]["interval_minutes"] == 5
     assert saves == ["window 1 window 2"]
+    # Batching was still off when the menu appeared, so a class in session could have started
+    # loading the model then; it is cancelled once batching turns out to be on.
+    assert in_child.calls() == [1.0, 0.5] and in_child.in_process == ["preload at menu"]
+    assert cancels == [1]
