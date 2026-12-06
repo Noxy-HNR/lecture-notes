@@ -133,6 +133,16 @@ instantly from **Your lessons**.
     faster. With a Claude model the box is hidden and fast mode is always off: Claude Code's
     fast mode bills as extra usage, so lessons never turn it on.
   - The video-clip search uses the chosen model's web search too.
+  - **Out of usage:** if a call fails because the chosen subscription hit its usage limit, the
+    rest of that build switches to the other subscription's model of the same tier (Opus ↔ Sol,
+    Sonnet ↔ Astra, Haiku ↔ Luna; Terra falls back to Sonnet), at the same effort, fast mode off.
+    It switches once and stays switched, so the length fix, picture choice and video search
+    don't hit the same limit again. Other failures (sign-in, timeouts, short rate limits) don't
+    switch. The Lessons page shows the switch while the build runs; the finished lesson lists it
+    first under its warnings, and `lesson.json` records the plan writer as `model` and the
+    original choice as `chosen_model`. If both subscriptions are out, the error names both
+    limits. When Claude was chosen, `ANTHROPIC_API_KEY` stays the last resort as before
+    (`lessons.FALLBACK_MODELS`).
   - A model that can't run here (Codex not installed, for example) is shown greyed out.
   - `lesson.json` records which model, effort and speed wrote each lesson.
 - **Visuals**: diagrams (processes, cycles, comparisons, timelines) are drawn with Mermaid,

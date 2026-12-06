@@ -440,17 +440,80 @@ def configure_model(model: str | None, effort: str | None, fast: bool = False) -
     notes.claude_model = lesson_model if lesson_model in notes.CLAUDE_MODELS else notes.CLAUDE_MODEL
     notes.claude_effort = lesson_effort
     notes.claude_fast = False   # Claude's fast mode bills extra usage; lessons never turn it on
+    global chosen_model, fallback_note, _limit_failure
+    chosen_model, fallback_note, _limit_failure = lesson_model, None, None
 
 
-def _ask_model(prompt: str, timeout: int, web_search: bool = False) -> str | None:
-    """One lesson-writing call to the chosen model. Claude falls back to the API key when the CLI
-    can't be used (not for web search, which needs the CLI's tool)."""
+# When the chosen model's subscription is out of usage, the build carries on with the other
+# subscription's model of the same tier (Claude <-> Codex), at the same effort, fast mode off.
+# It switches once per build and stays switched: every later call (length fix, picture choice,
+# video search) goes to the fallback instead of failing against the same limit again.
+FALLBACK_MODELS = {
+    "claude-opus-5-5": "gpt-6.2-sol", "claude-sonnet-5-5": "gpt-6.2-astra", "claude-haiku-5-5": "gpt-6-luna",
+    "gpt-6.2-sol": "claude-opus-5-5", "gpt-6.2-astra": "claude-sonnet-5-5",
+    "gpt-6.1-terra": "claude-sonnet-5-5", "gpt-6-luna": "claude-haiku-5-5",
+}
+chosen_model = lesson_model   # what the page asked for; lesson_model is who is writing now
+fallback_note = None          # set when a usage limit moved this build to the other subscription
+_limit_failure = None         # the failure that caused the switch, for the error if both fail
+
+
+is_usage_limit = notes.is_usage_limit   # one pattern for both CLIs, shared with the notes cleanup
+
+
+def _provider(model: str) -> str:
+    return "Codex" if model in codex_cli.MODELS else "Claude"
+
+
+def _last_failure() -> str | None:
+    return codex_cli.last_failure if lesson_model in codex_cli.MODELS else notes.last_cli_failure
+
+
+def _switch_after_usage_limit() -> bool:
+    """After a failed call: if it failed on the subscription's usage limit and the other
+    subscription's CLI is installed, moves the rest of this build to it. True if it switched."""
+    global lesson_model, lesson_fast, fallback_note, _limit_failure
+    failure = _last_failure()
+    target = FALLBACK_MODELS.get(lesson_model)
+    if fallback_note is not None or not is_usage_limit(failure) or target is None:
+        return False
+    usable = codex_cli.available()[0] if target in codex_cli.MODELS else notes.cli_available()
+    if not usable:
+        return False
+    previous = lesson_model
+    _limit_failure = failure
+    fallback_note = (f"{_provider(previous)}'s usage limit was reached, so {model_label(target)} "
+                     f"wrote this lesson from then on instead of {model_label(previous)}")
+    lesson_model, lesson_fast = target, False
+    if target in notes.CLAUDE_MODELS:
+        notes.claude_model = target
+    print(fallback_note, flush=True)
+    if _active_job is not None:
+        _update(_active_job, fallback=fallback_note, model_now=target)
+    return True
+
+
+_active_job = None   # the build in this process, so a fallback can show on the Lessons page
+
+
+def _ask_subscription(prompt: str, timeout: int, web_search: bool) -> str | None:
     if lesson_model in codex_cli.MODELS:
         return codex_cli.run(prompt, lesson_model, lesson_effort, lesson_fast, timeout, web_search=web_search)
     if web_search:
         return notes._try_claude_cli_format(prompt, timeout=timeout, web_search=True)
-    return (notes._try_claude_cli_format(prompt, timeout=timeout)
-            or notes._try_claude_api_format(prompt, max_tokens=16000))
+    return notes._try_claude_cli_format(prompt, timeout=timeout)
+
+
+def _ask_model(prompt: str, timeout: int, web_search: bool = False) -> str | None:
+    """One lesson-writing call. Goes to the current model's CLI; on a usage limit it moves the
+    build to the other subscription (FALLBACK_MODELS) and asks again. When Claude was chosen,
+    the Claude API key is the last resort (not for web search, which needs a CLI's tool)."""
+    reply = _ask_subscription(prompt, timeout, web_search)
+    if reply is None and _switch_after_usage_limit():
+        reply = _ask_subscription(prompt, timeout, web_search)
+    if reply is None and not web_search and chosen_model in notes.CLAUDE_MODELS:
+        reply = notes._try_claude_api_format(prompt, max_tokens=16000)
+    return reply
 
 
 _ask_claude = _ask_model   # older name, kept for callers and tests
@@ -459,10 +522,12 @@ _ask_claude = _ask_model   # older name, kept for callers and tests
 def _plan_failure_message() -> str:
     """Says why the lesson couldn't be written, using the recorded reason when there is one."""
     if lesson_model in codex_cli.MODELS:
-        return f"The lesson could not be written: {codex_cli.last_failure or 'Codex returned nothing'}."
-    reason = notes.last_cli_failure
-    if not reason:
-        return "The lesson could not be written: the Claude API fallback failed too (check ANTHROPIC_API_KEY)."
+        reason = codex_cli.last_failure or "Codex returned nothing"
+    else:
+        reason = notes.last_cli_failure or "the Claude API fallback failed too (check ANTHROPIC_API_KEY)"
+    if fallback_note is not None:
+        return (f"The lesson could not be written: {_limit_failure}; the fallback to "
+                f"{model_label(lesson_model)} failed too: {reason}.")
     return f"The lesson could not be written: {reason}."
 
 
@@ -1349,7 +1414,8 @@ def build_lesson(code: str, start: date, end: date, voice: str, job: dict | None
     """Builds a lesson and returns its id. Works in lessons/<id>.partial/ and renames it on
     success, so a failed or interrupted build never shows up as a broken lesson. With a `topic`
     the lesson is made from that description and no notes are read."""
-    job = job if job is not None else {}
+    global _active_job
+    job = _active_job = job if job is not None else {}
     warnings = []
     if topic:
         class_title, notes_markdown, dates = topic_title(topic), None, [start.isoformat()]
@@ -1385,6 +1451,7 @@ def build_lesson(code: str, start: date, end: date, voice: str, job: dict | None
                 warnings.append(miss)
         plan_cache.parent.mkdir(parents=True, exist_ok=True)
         _write_json(plan_cache, lesson)
+    plan_model = lesson_model   # who wrote the plan (the fallback, if a limit hit before or during it)
 
     lesson_id = f"{code.replace(' ', '_')}_{start:%Y%m%d}-{end:%Y%m%d}_{datetime.now():%Y%m%d%H%M%S}"
     LESSONS_DIR.mkdir(exist_ok=True)
@@ -1489,11 +1556,14 @@ def build_lesson(code: str, start: date, end: date, voice: str, job: dict | None
         # audio_seconds is measured at the chosen speed; scale back to content minutes
         if minutes and total and abs(total * speed / 60 - minutes) > minutes * LENGTH_TOLERANCE:
             warnings.append(f"The recorded lesson runs {total * speed / 60:.0f} minutes; {minutes} were requested")
+        if fallback_note:
+            warnings.insert(0, fallback_note)
         record = {"id": lesson_id, "class_code": code, "class_title": class_title,
                   "title": lesson["title"], "tldr": lesson["tldr"], "dates": dates,
                   "start": start.isoformat(), "end": end.isoformat(),
                   "created_at": time.time(), "voice": voice, "speed": speed,
-                  "model": lesson_model, "model_label": model_label(lesson_model),
+                  "model": plan_model, "model_label": model_label(plan_model),
+                  **({"chosen_model": chosen_model} if chosen_model != plan_model else {}),
                   "effort": lesson_effort, "fast": lesson_fast, "focus": focus,
                   "minutes": minutes,
                   "duration_seconds": round(total, 1), "warnings": warnings, "slides": slides}

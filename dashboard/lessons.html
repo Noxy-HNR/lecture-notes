@@ -379,7 +379,9 @@ function showJob(job) {
   $('bar').style.width = Math.round((job.progress || 0) * 100) + '%';
   const narrating = job.narration && job.narration.total
     ? ` · narration ${job.narration.done}/${job.narration.total}` : '';
-  $('stage').textContent = (job.stage || '') + narrating;
+  // A usage limit moved the build to the other subscription's model (lessons.FALLBACK_MODELS)
+  const switched = job.fallback && job.status === 'running' ? ` · ${job.fallback}` : '';
+  $('stage').textContent = (job.stage || '') + narrating + switched;
   $('elapsed').textContent = end ? clockCount((end - started) / 1000) : '';
   const wording = etaWording(job, now);
   $('eta').hidden = !wording;

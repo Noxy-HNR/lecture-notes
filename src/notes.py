@@ -271,6 +271,12 @@ def _try_claude_cli_format(prompt: str, timeout: int = CLI_TIMEOUT_SECONDS,
         )
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()[-300:]
+            # The usage-limit line can be on stdout while stderr holds something unrelated, or
+            # earlier than the last 300 characters: keep it, the lesson fallback looks for it.
+            limit = next((line.strip() for line in f"{result.stderr}\n{result.stdout}".splitlines()
+                          if is_usage_limit(line)), "")
+            if limit and limit not in detail:
+                detail = f"{limit} | {detail}" if detail else limit
             last_cli_failure = f"the Claude CLI exited with code {result.returncode}" + (f": {detail}" if detail else "")
             return None
         text = result.stdout.strip()
@@ -359,11 +365,22 @@ def _local_format(class_title: str, session_date: str, transcript: str, class_co
 last_fallback_reason = None
 
 
+# A subscription's usage limit, in either CLI's failure. Claude: "You've hit your limit · resets
+# 3pm", "You've hit your 5-hour limit", "... weekly limit" (older: "Claude AI usage limit
+# reached"). Codex: "You've hit your usage limit ... try again at 3:52 PM". A short "rate limit"
+# isn't one.
+_USAGE_LIMIT_RE = re.compile(r"hit your .*limit|usage limit", re.I)
+
+
+def is_usage_limit(failure: str | None) -> bool:
+    return bool(failure and _USAGE_LIMIT_RE.search(failure))
+
+
 def claude_failure_summary(failure: str | None) -> str:
     """The CLI's failure in a few words: the usage-limit message is the common one."""
     if not failure:
         return "Claude couldn't be reached"
-    if re.search(r"hit your .*limit", failure, re.I):
+    if is_usage_limit(failure):
         reset = re.search(r"resets\s+([^()·]+?)\s*(?:\(|$)", failure)
         return "Claude's usage limit was reached" + (f" (resets {reset.group(1).strip()})" if reset else "")
     return "Claude couldn't be reached: " + failure.removeprefix("the Claude CLI ").strip()

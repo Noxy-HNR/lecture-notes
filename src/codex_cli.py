@@ -13,6 +13,7 @@ Settings, as checked against codex-cli 0.167.0's model catalog (`codex debug mod
   web_search              "live" for the video-clip search, "disabled" for everything else
 """
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -98,12 +99,18 @@ def run(prompt: str, model: str, effort: str = "high", fast: bool = False, timeo
             return None
         reply = Path(reply_path).read_text(encoding="utf-8", errors="replace").strip() \
             if Path(reply_path).is_file() else ""
+    # A usage-limit line anywhere in stderr is kept: Codex can print more after it, and the
+    # lesson builder switches to Claude only when it sees it (lessons.FALLBACK_MODELS).
+    limit = next((line.strip() for line in (err or "").splitlines()
+                  if re.search(r"hit your .*limit|usage limit", line, re.I)), "")
     if process.returncode != 0:
         detail = " ".join((err or "").strip().splitlines()[-3:])[-300:]
+        if limit and limit not in detail:
+            detail = f"{limit} | {detail}" if detail else limit
         last_failure = f"{label} (Codex) exited with code {process.returncode}" + (f": {detail}" if detail else "")
         return None
     if not reply:
-        last_failure = f"{label} (Codex) returned an empty reply"
+        last_failure = f"{label} (Codex) returned an empty reply" + (f": {limit}" if limit else "")
         return None
     return reply
 
