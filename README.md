@@ -119,6 +119,12 @@ instantly from **Your lessons**.
   transcription, so where they look garbled or wrong the slide teaches the correct version
   and shows a **Heads up** saying what the notes said. Lessons end with a recap and quick
   check questions (answers hidden until you reveal them).
+- **Study material** (optional, up to 120,000 characters): paste review questions with their
+  answers (Kahoot, Jeopardy), the instructor's study guide or student-made review slides. Every
+  concept it tests is taught and the check questions copy its style; an instructor's study
+  guide counts as authoritative, while mistakes in quizzes and student slides are corrected
+  with a **Heads up**. It's part of the saved-plan key, so a retry with the same material
+  reuses the plan, and `lesson.json` records its size as `study_material_chars`.
 - **Model, effort and fast mode**: the Lessons page's **Model** menu chooses who writes the
   lesson. Your note saves aren't affected; they always use Claude Sonnet 5.5 at high effort.
   - **Claude**: Sonnet 5.5 (the default), Opus 5.5 or Haiku 5.5, through the Claude CLI on

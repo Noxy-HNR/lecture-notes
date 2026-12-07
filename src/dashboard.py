@@ -765,7 +765,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 10_000:
+            # pasted study material can be up to lessons.MAX_MATERIALS_CHARS (UTF-8 and JSON escapes included)
+            if not 0 < length <= 500_000:
                 raise ValueError("Request is empty or too large")
             payload = json.loads(self._read_body(length))
             if not isinstance(payload, dict):

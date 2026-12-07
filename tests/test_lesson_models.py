@@ -327,3 +327,40 @@ def test_the_page_gets_the_model_list(monkeypatch):
     assert [o["id"] for o in options] == ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5",
                                           "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]
     assert {o["provider"] for o in options} == {"claude", "codex"} and all(o["available"] for o in options)
+
+
+# --- study material from review sessions ---------------------------------------------------------------
+
+def test_study_material_goes_into_the_prompt_and_the_plan_key(library):
+    material = "## Kahoot: Exam 6 review\n1. What does ploidy tell us?\n   ANSWER: sets of chromosomes"
+    prompt = lessons.build_lesson_prompt("Chem", "CHEM 1450", "2026-09-02", "2026-09-09", "notes", "", 0, material)
+    assert "EXAM-STYLE STUDY MATERIAL" in prompt and "What does ploidy tell us?\n   ANSWER" in prompt
+    assert prompt.index("STUDY MATERIAL:") < prompt.index("NOTES (")
+    plain = lessons.build_lesson_prompt("Chem", "CHEM 1450", "2026-09-02", "2026-09-09", "notes")
+    assert "STUDY MATERIAL" not in plain
+    start, end = lessons.date(2026, 9, 2), lessons.date(2026, 9, 9)
+    assert lessons.plan_cache_path("CHEM 1450", start, end, "notes") == \
+        lessons.plan_cache_path("CHEM 1450", start, end, "notes", "", 0, ""), "plain builds keep their keys"
+    assert lessons.plan_cache_path("CHEM 1450", start, end, "notes", "", 0, material) != \
+        lessons.plan_cache_path("CHEM 1450", start, end, "notes")
+
+
+def test_study_material_is_kept_line_by_line_and_limited():
+    assert lessons.clean_materials("a\r\nb\x00c\n\n") == "a\nb c"
+    assert lessons.clean_materials(None) == ""
+    with pytest.raises(ValueError):
+        lessons.clean_materials("x" * (lessons.MAX_MATERIALS_CHARS + 1))
+
+
+def test_a_build_carries_its_study_material_to_the_builder(spawned):
+    lessons.start_lesson({"class_code": "CHEM 1450", "start": "2026-09-02", "end": "2026-09-09",
+                          "materials": "Q: Hydroxyl?\nA: -OH"})
+    assert job_of(spawned)["materials"] == "Q: Hydroxyl?\nA: -OH"
+
+
+def test_a_built_lesson_used_the_study_material(library, fakes):
+    fakes.replies = [json.dumps(PLAN)]
+    lesson_id = lessons.build_lesson("CHEM 1450", lessons.date(2026, 9, 2), lessons.date(2026, 9, 9),
+                                     lessons.speech.DEFAULT_VOICE, {}, materials="Q: Carbonyl?\nA: C=O")
+    assert "Q: Carbonyl?\nA: C=O" in fakes.prompts[0]
+    assert lessons.get_lesson(lesson_id)["study_material_chars"] == len("Q: Carbonyl?\nA: C=O")

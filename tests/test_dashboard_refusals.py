@@ -62,7 +62,7 @@ REFUSALS = [
     ("corrections: other site", "/api/corrections/save", FOREIGN, b"{}", "application/json", 403),
     ("corrections: not JSON", "/api/corrections/save", {}, b"a=b", "application/x-www-form-urlencoded", 415),
     ("lessons: other site", "/api/lessons/create", FOREIGN, b"{}", "application/json", 403),
-    ("lessons: too large", "/api/lessons/create", {}, b" " * 20_000, "application/json", 400),
+    ("lessons: too large", "/api/lessons/create", {}, b" " * 600_000, "application/json", 400),
     ("jev: not from the dashboard", "/api/jev/settings", {}, b'{"enabled": false}', "application/json", 403),
     ("jev: too large", "/api/jev/settings", OURS, b" " * 5_000, "application/json", 400),
     ("jev key: not from the dashboard", "/api/jev/key", {}, b'{"key": "x"}', "application/json", 403),

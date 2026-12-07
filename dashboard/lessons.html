@@ -107,6 +107,11 @@ button:disabled{opacity:.45;cursor:not-allowed}[hidden]{display:none!important}
           placeholder="e.g. walk through Lewis structures step by step, more practice on formal charge"></textarea>
         <span class="hint"><span>Gets extra depth and practice. Everything else is still covered.</span><span id="focus-count"></span></span>
       </label>
+      <label class="field">Study material (optional)
+        <textarea id="materials" maxlength="120000" rows="4"
+          placeholder="Paste review questions, a study guide or review slides: Kahoot or Jeopardy questions with their answers, the instructor's study guide list..."></textarea>
+        <span class="hint"><span>Every concept it tests is taught, and the check questions copy its style. Mistakes in student-made material are corrected.</span><span id="materials-count"></span></span>
+      </label>
       </div>
       <div id="free-fields" hidden>
         <label class="field">What do you want to learn?
@@ -462,7 +467,8 @@ async function retryBuild() {
     const result = await call('/api/lessons/create', postJson(job.topic
       ? { topic: job.topic, voice: job.voice, speed: job.speed || '', minutes: minutesText, ...retryPower(job) }
       : { class_code: job.class_code, start: job.start, end: job.end, voice: job.voice,
-          focus: job.focus || '', speed: job.speed || '', minutes: minutesText, ...retryPower(job) }));
+          focus: job.focus || '', materials: job.materials || '', speed: job.speed || '',
+          minutes: minutesText, ...retryPower(job) }));
     if (result.ok) { jobStarted = Date.now(); track(result.data.job_id); }
     else notice(failureText(result), 'error');
   } finally {
@@ -551,6 +557,10 @@ $('focus').oninput = () => {
   const n = $('focus').value.length;
   $('focus-count').textContent = n > 450 ? `${n}/600` : '';
 };
+$('materials').oninput = () => {
+  const n = $('materials').value.length;
+  $('materials-count').textContent = n > 100000 ? `${n.toLocaleString()}/120,000` : '';
+};
 $('topic').oninput = () => {
   const n = $('topic').value.length;
   $('topic-count').textContent = n > 1200 ? `${n}/1500` : '';
@@ -572,8 +582,8 @@ $('build').onclick = async () => {
         ? { topic: $('topic').value.trim(), voice: $('voice').value, speed: $('speed').value,
             minutes: $('minutes').value.trim(), ...buildPower() }
         : { class_code: $('class').value, start: $('start').value, end: $('end').value,
-            voice: $('voice').value, focus: $('focus').value.trim(), speed: $('speed').value,
-            minutes: $('minutes').value.trim(), ...buildPower() }),
+            voice: $('voice').value, focus: $('focus').value.trim(), materials: $('materials').value.trim(),
+            speed: $('speed').value, minutes: $('minutes').value.trim(), ...buildPower() }),
     });
     jobStarted = Date.now(); track(job_id);
   } catch (error) { notice(error.message, 'error'); }
