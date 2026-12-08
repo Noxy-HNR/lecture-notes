@@ -215,6 +215,17 @@ class TestBuild:
         fakes.replies = ["not json at all", json.dumps(PLAN), json.dumps({"choices": {}})]
         lesson_id = lessons.build_lesson("CHEM 1450", date(2026, 9, 9), date(2026, 9, 9), "af_heart")
         assert "not valid JSON" in fakes.prompts[1] and lessons.get_lesson(lesson_id)["title"] == "Functional groups"
+        assert "(No JSON object in the reply)" in fakes.prompts[1], "the retry says what was wrong"
+
+    def test_a_cut_short_plan_is_retried_and_never_built(self, library, fakes):
+        stub = {"title": "Stub", "tldr": "t", "slides": [PLAN["slides"][0]]}
+        fakes.replies = [json.dumps(stub), json.dumps(PLAN), json.dumps({"choices": {}})]
+        lesson_id = lessons.build_lesson("CHEM 1450", date(2026, 9, 9), date(2026, 9, 9), "af_heart")
+        assert "incomplete (The lesson plan had only 1 usable slide(s)" in fakes.prompts[1]
+        assert len(lessons.get_lesson(lesson_id)["slides"]) == len(PLAN["slides"])
+        fakes.replies, fakes.prompts[:] = [json.dumps(stub), json.dumps(stub)], []
+        with pytest.raises(ValueError, match="cut short"):
+            lessons.build_lesson("CHEM 1450", date(2026, 9, 9), date(2026, 9, 9), "af_heart", focus="again")
 
     def test_narration_is_cached_so_a_rebuild_skips_the_voice(self, library, fakes, monkeypatch):
         calls = []
@@ -520,9 +531,13 @@ def test_lesson_timeout_covers_a_focused_plan():
 
 
 def _plan_of(words: int) -> dict:
+    """A plan whose narration totals `words` words: one long slide and two one-word ones (a plan
+    needs lessons.MIN_SLIDES slides)."""
     return {"title": "T", "tldr": "t", "slides": [
-        {"kind": "concept", "title": "Slide", "bullets": [], "narration": "word " * words,
-         "visual": {"type": "none"}}]}
+        {"kind": "concept", "title": "Slide", "bullets": [], "narration": "word " * (words - 2),
+         "visual": {"type": "none"}},
+        *({"kind": "concept", "title": f"Slide {n}", "bullets": [], "narration": "word",
+           "visual": {"type": "none"}} for n in (2, 3))]}
 
 
 class TestLessonLength:
@@ -574,7 +589,7 @@ class TestLessonLength:
     def test_a_short_plan_is_rewritten_longer_and_the_better_one_wins(self, fakes):
         fakes.replies = [json.dumps(_plan_of(300))]
         plan, warning = lessons._fit_length("PROMPT", _plan_of(100), 2)
-        assert warning is None and len(plan["slides"][0]["narration"].split()) == 300
+        assert warning is None and sum(len(s["narration"].split()) for s in plan["slides"]) == 300
         assert "YOUR FIRST DRAFT" in fakes.prompts[0] and "Make it longer" in fakes.prompts[0]
         assert fakes.prompts[0].startswith("PROMPT")
 

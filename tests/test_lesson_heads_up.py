@@ -28,6 +28,24 @@ def test_the_prompt_says_to_teach_what_the_professor_taught():
     assert "Never mention the transcript" in prompt
 
 
+def test_the_prompt_keeps_the_professors_version_and_flags_corrections_first():
+    """In the 2026-12-08 benchmark GPT models swapped in textbook versions (ACE2, the Berlin
+    patient) in the narration, and Claude models spent heads-ups on generic mix-ups instead of
+    the lecture's real mistakes."""
+    prompt = lessons.build_lesson_prompt("Biology", "BIOL 1440", "2026-12-03", "2026-12-03", "- notes")
+    assert "Never swap in another version there" in prompt
+    assert "First priority" in prompt and "the professor's version is the one" in prompt
+    assert "Only if slots remain" in prompt
+
+
+def test_a_plan_cut_short_is_refused():
+    """Opus once replied with a valid plan of a single overview slide."""
+    import pytest
+    with pytest.raises(ValueError, match="only 1 usable slide"):
+        lessons.parse_lesson(plan(slide("What you'll learn")))
+    assert len(lessons.parse_lesson(plan(*[slide(t) for t in "ABC"]))["slides"]) == lessons.MIN_SLIDES
+
+
 def test_heads_ups_about_the_transcript_are_dropped():
     lesson = lessons.parse_lesson(plan(
         slide("A", "The transcript said 'fight', but it means 'like'."),

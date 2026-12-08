@@ -115,10 +115,17 @@ instantly from **Your lessons**.
 - **What it teaches**: the notes in that date range decide what's covered - everything
   testable in them is taught - but the explanations go well beyond them: plain-language
   re-explanations, analogies, worked examples, context and common mistakes, written by
-  Claude (CLI/API, same model as note formatting). The notes come from speech
-  transcription, so where they look garbled or wrong the slide teaches the correct version
-  and shows a **Heads up** saying what the notes said. Lessons end with a recap and quick
-  check questions (answers hidden until you reveal them).
+  the model chosen below. The notes come from speech transcription: a mis-heard word is
+  quietly taught as the intended one. What the professor actually said is taught as said,
+  everywhere on the slide, since that's what the exam expects, even where it's wrong. A
+  clear mistake gets a **Heads up** on its slide saying the professor's version is the one for
+  this exam and what the accepted answer is elsewhere; those come before heads-ups about
+  common mix-ups (at most 4 a lesson). Lessons end with a recap and quick check questions
+  (answers hidden until you reveal them). A reply with fewer than 3 usable slides is treated
+  as cut short: the model is asked once more, and the build fails rather than save it
+  (changed 2026-12-08, after a model comparison showed GPT models quietly swapping in the
+  textbook version, Claude models repeating mistakes unflagged, and Opus once returning one
+  slide).
 - **Study material** (optional, up to 120,000 characters): paste review questions with their
   answers (Kahoot, Jeopardy), the instructor's study guide or student-made review slides. Every
   concept it tests is taught and the check questions copy its style; an instructor's study
