@@ -628,7 +628,7 @@ def _clean_visual(visual) -> dict:
     return {"type": "none"}
 
 
-MAX_HEADS_UP = 4   # heads-ups in a whole lesson; more than a few and they stop meaning anything
+MAX_HEADS_UP = 6   # heads-ups in a whole lesson; more than a few and they stop meaning anything
 MIN_SLIDES = 3     # fewer usable slides than this is a reply that stopped early, not a lesson
 # A heads-up about the transcript or its verify flags isn't teaching anything.
 _TRANSCRIPT_TALK = re.compile(r"⚠|\bverify\b|transcri|mis-?heard|garbled", re.IGNORECASE)

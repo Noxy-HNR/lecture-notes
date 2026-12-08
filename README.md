@@ -120,8 +120,8 @@ instantly from **Your lessons**.
   everywhere on the slide, since that's what the exam expects, even where it's wrong. A
   clear mistake gets a **Heads up** on its slide saying the professor's version is the one for
   this exam and what the accepted answer is elsewhere; those come before heads-ups about
-  common mix-ups (at most 4 a lesson). Lessons end with a recap and quick check questions
-  (answers hidden until you reveal them). A reply with fewer than 3 usable slides is treated
+  common mix-ups (at most 6 a lesson; 4 was too few for a lecture with about 7 mistakes).
+  Lessons end with a recap and quick check questions (answers hidden until you reveal them). A reply with fewer than 3 usable slides is treated
   as cut short: the model is asked once more, and the build fails rather than save it
   (changed 2026-12-08, after a model comparison showed GPT models quietly swapping in the
   textbook version, Claude models repeating mistakes unflagged, and Opus once returning one
