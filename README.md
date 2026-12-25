@@ -1036,12 +1036,12 @@ poll. Measured 2026-12-03 with a 60 s poll period: the GPU left D3 every 60 s an
 about 10 s each time (about a sixth of the time), against one ~20 s wake per 15-minute batch from
 the recorder. That costs more than an underclock saves (0.1-0.3 W, see above).
 
-**Fewer Claude launches on battery.** Whether or not batching is on, a mid-lecture save on
-battery proofreads and formats in one Claude call instead of two (`combine_proofread`). Each
+**Fewer Claude launches.** Whether or not batching is on, and on battery or plugged in, a mid-lecture
+save proofreads and formats in one Claude call instead of two (`combine_proofread`). Each
 Claude CLI launch takes about 0.3-0.7 GB and a burst of CPU; a 71-minute lecture made 28 of
 them, and with batching plus this it makes about 5. Proofreading is not skipped, because the
 final save only rewrites the whole lecture when speaker separation or vocabulary corrections
-run. Saves while plugged in, and the final save, are unchanged.
+run. The final save is unchanged.
 
 ## Recorder efficiency experiments
 

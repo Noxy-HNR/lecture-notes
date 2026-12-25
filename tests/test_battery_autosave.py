@@ -1,6 +1,6 @@
-"""On battery, a mid-lecture save proofreads and formats in one Claude call instead of two
-(each Claude CLI launch costs ~0.3-0.7 GB and a burst of CPU). The final save, and every save
-while plugged in, keeps the normal two-step path."""
+"""A mid-lecture save proofreads and formats in one Claude call instead of two (each Claude CLI
+launch costs ~0.3-0.7 GB and a burst of CPU), on battery or plugged in. The final save keeps the
+normal two-step path."""
 import pytest
 
 import main
@@ -21,9 +21,10 @@ class FakeSession:
 @pytest.mark.parametrize("on_battery, is_final, combined", [
     (True, False, True),     # battery autosave: one call
     (True, True, False),     # final save: unchanged
-    (False, False, False),   # plugged in: unchanged
+    (False, False, True),    # plugged in: the same one call
+    (False, True, False),    # plugged-in final save: unchanged
 ])
-def test_battery_autosave_uses_one_claude_call(monkeypatch, tmp_path, on_battery, is_final, combined):
+def test_autosave_uses_one_claude_call(monkeypatch, tmp_path, on_battery, is_final, combined):
     calls = []
 
     def fake_save(code, title, text, date, mode="auto", combine_proofread=False, session_id=None, **kwargs):
