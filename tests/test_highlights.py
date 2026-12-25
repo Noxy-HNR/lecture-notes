@@ -119,6 +119,39 @@ def test_glossary_changes_do_not_force_a_rescan(lab, monkeypatch):
     assert not highlights.needs_scan(SID)
 
 
+def test_unchanged_recordings_are_not_read_again(lab, monkeypatch):
+    folder, _ = lab
+    write_recording(folder, SID, TEXTS)
+    highlights.scan_session(SID)
+    reads = []
+    real = highlights.load_transcript
+    monkeypatch.setattr(highlights, "load_transcript", lambda *a: reads.append(a) or real(*a))
+    assert not highlights.needs_scan(SID) and not highlights.needs_scan(SID)
+    assert len(reads) == 1
+    # Each file the answer depends on is noticed: the transcript, then the stored answers.
+    write_recording(folder, SID, TEXTS + ["One more thing before you go."])
+    assert highlights.needs_scan(SID) and len(reads) == 2
+    highlights.scan_session(SID)
+    assert not highlights.needs_scan(SID)
+    (folder / f"{SID}_highlights.json").unlink()
+    assert highlights.needs_scan(SID)
+
+
+def test_a_renamed_course_is_noticed(lab, monkeypatch, tmp_path):
+    import schedule
+    folder, _ = lab
+    write_recording(folder, SID, TEXTS)
+    highlights.scan_session(SID)
+    assert not highlights.needs_scan(SID)
+    data = schedule.load_schedule()
+    for cls in data["classes"]:
+        cls["title"] = cls["title"] + " (renamed)"
+    renamed = tmp_path / "schedule.json"
+    renamed.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(schedule, "SCHEDULE_PATH", renamed)
+    assert highlights.needs_scan(SID)
+
+
 def test_contact_details_are_redacted_before_sending(lab):
     folder, asked = lab
     write_recording(folder, SID, ["Email me at prof@school.edu about the paper due Friday."])
