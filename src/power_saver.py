@@ -235,12 +235,31 @@ def _save(state):
     os.replace(tmp, STATE_PATH)
 
 
-def status(run=_run):
+# The Diagnostics page asks for status() every 15 seconds and each value is a powercfg process, so
+# they are reused for a minute. Switching always reads them again.
+READ_AGAIN_SECONDS = 60
+_values = {"at": None, "rows": None}
+_values_lock = threading.Lock()   # a poll that began before a switch can't store its older answer
+
+
+def _battery_values(run=_run, fresh=False):
+    """Every setting's battery value, in SETTINGS order. Only real powercfg answers are reused."""
+    if run is not _run:
+        return [read_battery_value(sub, setting, run) for _, sub, setting, _, _ in SETTINGS]
+    with _values_lock:
+        now = time.monotonic()
+        if fresh or _values["rows"] is None or now - _values["at"] >= READ_AGAIN_SECONDS:
+            _values["rows"] = [read_battery_value(sub, setting, run) for _, sub, setting, _, _ in SETTINGS]
+            _values["at"] = now
+        return _values["rows"]
+
+
+def status(run=_run, fresh=False):
     import power
     state = _load()
     rows = []
-    for key, sub, setting, target, label in SETTINGS:
-        current = read_battery_value(sub, setting, run) if sys.platform == "win32" else None
+    values = _battery_values(run, fresh) if sys.platform == "win32" else [None] * len(SETTINGS)
+    for (key, sub, setting, target, label), current in zip(SETTINGS, values):
         rows.append({"key": key, "label": label, "battery_value": current, "max_value": target,
                      "applied": current == target})
     return {"on": bool(state.get("on")), "since": state.get("since"),
@@ -288,7 +307,7 @@ def _turn_on(run, sweep):
     report.extend(sweep())
     state["last_report"] = report
     _save(state)
-    return status(run)
+    return status(run, fresh=True)
 
 
 def _turn_off(run):
@@ -296,7 +315,7 @@ def _turn_off(run):
     report = []
     if not state.get("on"):
         _save({"on": False, "last_report": report})
-        return status(run)
+        return status(run, fresh=True)
     by_key = {key: (sub, setting, label) for key, sub, setting, _, label in SETTINGS}
     failed = {}
     for key, before in state.get("saved", {}).items():
@@ -316,7 +335,7 @@ def _turn_off(run):
     else:
         report.append("Ended processes stay closed until you open them again or sign in again.")
         _save({"on": False, "last_report": report})
-    return status(run)
+    return status(run, fresh=True)
 
 
 def set_mode(payload):
