@@ -2683,11 +2683,11 @@ def _save(cls, session: Session, session_date, mode, note="", is_final=False,
             if older:
                 text = " ".join(seg["text"] for seg in older) + " " + text
                 window = {**window, "segments": older + list(window["segments"])}
-        # On battery, a mid-lecture save proofreads and formats in ONE Claude call instead of two:
-        # every Claude CLI launch costs ~0.3-0.7 GB and a burst of CPU, and the notes come out the
-        # same. Proofreading is not skipped: the final save doesn't redo earlier windows.
-        import power
-        combine = not is_final and power.on_battery()
+        # A mid-lecture save proofreads and formats in ONE Claude call instead of two: every Claude
+        # CLI launch costs ~0.3-0.7 GB and a burst of CPU, and the separate proofread also writes
+        # the whole window back out. Proofreading is not skipped: the final save doesn't redo
+        # earlier windows.
+        combine = not is_final
         try:
             path, method = notes.format_and_save(cls["code"], cls["title"], text, session_date, mode=mode,
                                                  combine_proofread=combine, session_id=session.session_id)
