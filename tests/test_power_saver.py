@@ -146,3 +146,23 @@ def test_two_tabs_turning_it_on_at_once_keep_the_real_originals(plan, monkeypatc
 def test_set_mode_rejects_anything_but_a_boolean(plan):
     with pytest.raises(ValueError):
         power_saver.set_mode({"on": "yes"})
+
+
+def test_page_polls_reuse_the_values_and_a_switch_reads_them_again(plan, monkeypatch):
+    fake, _ = plan
+    clock = [1000.0]
+    monkeypatch.setattr(power_saver, "_run", fake)
+    monkeypatch.setattr(power_saver, "_values", {"at": None, "rows": None})
+    monkeypatch.setattr(power_saver.time, "monotonic", lambda: clock[0])
+    queries = lambda: sum(call[1] == "/query" for call in fake.calls)
+    settings = len(power_saver.SETTINGS)
+
+    first = power_saver.status(run=fake)
+    assert power_saver.status(run=fake) == first and queries() == settings
+    clock[0] += power_saver.READ_AGAIN_SECONDS
+    power_saver.status(run=fake)
+    assert queries() == 2 * settings
+    assert not any(row["applied"] for row in first["settings"])
+    on = power_saver.turn_on(run=fake, sweep=lambda: [])
+    assert [row["applied"] for row in on["settings"]].count(True) == settings - 1
+    assert power_saver.status(run=fake)["settings"] == on["settings"]
