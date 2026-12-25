@@ -220,8 +220,42 @@ def live_session() -> str | None:
     return Path(wav).stem or None
 
 
+def _stat(path: Path):
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
+def _scan_inputs(session_id: str) -> tuple:
+    """Everything needs_scan's answer depends on, without opening any of it: the transcript, its
+    corrections, the stored answers, the schedule (course titles are part of the question) and
+    the questions themselves."""
+    import schedule
+    paths = [STATE_DIR / (session_id + suffix)
+             for suffix in ("_segments.jsonl", "_raw.txt", "_corrections.json", "_highlights.json")]
+    paths.append(Path(schedule.SCHEDULE_PATH))
+    return (QUESTIONS_VERSION, *((str(path), _stat(path)) for path in paths))
+
+
+_scan_answers = {}  # session id -> (inputs, answer)
+
+
 def needs_scan(session_id: str) -> bool:
-    """True when some segment has never been asked, or was asked about different text."""
+    """True when some segment has never been asked, or was asked about different text.
+
+    The scanner asks this about every recording each minute and the Diagnostics page every 15
+    seconds, so the answer is kept until one of the files behind it changes. The inputs are read
+    before the files: a file that changes meanwhile gives a new answer on the next call."""
+    inputs = _scan_inputs(session_id)
+    known = _scan_answers.get(session_id)
+    if known is None or known[0] != inputs:
+        known = _scan_answers[session_id] = (inputs, _compare_with_stored(session_id))
+    return known[1]
+
+
+def _compare_with_stored(session_id: str) -> bool:
     try:
         transcript = load_transcript(STATE_DIR, session_id)
     except (FileNotFoundError, ValueError):
@@ -407,7 +441,7 @@ def mishearings(session_id: str) -> dict:
 
 class Scanner(threading.Thread):
     """Scans recordings that need it, newest first, one at a time. Idle checks are cheap (a
-    digest comparison per segment), so it looks again every minute; after a failure it waits
+    few file stats per recording, see needs_scan), so it looks again every minute; after a failure it waits
     longer, and a rejected key waits until the key changes."""
 
     IDLE_SECONDS = 60
